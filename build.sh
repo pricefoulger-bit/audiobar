@@ -1,6 +1,4 @@
 #!/bin/bash
-# Rebuild AudioBar.app with swiftc. Requires Xcode Command Line Tools on macOS 14+.
-# Swift 5 language mode avoids Swift 6 strict-concurrency errors on 6.1 / 6.2 toolchains.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -28,14 +26,14 @@ case "${ARCH}" in
 esac
 
 swiftc \
-  -swift-version 5 \
+  -swift-version 6 \
+  -warnings-as-errors \
   -O \
   -target "${TARGET}" \
   -sdk "${SDK}" \
   -framework Foundation \
   -framework AppKit \
   -framework CoreAudio \
-  -framework AudioToolbox \
   -framework ServiceManagement \
   -framework IOBluetooth \
   -framework Network \

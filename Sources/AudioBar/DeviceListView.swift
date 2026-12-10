@@ -1,35 +1,21 @@
 import AppKit
 import CoreAudio
 
-/// Scrollable device column. Rows are frame-positioned so the list does not depend on
-/// a stack view inside an `NSScrollView` document view. The list reports the height it
-/// needs (`preferredHeight`) so the panel can size to its rows instead of a fixed box.
 final class DeviceListView: NSView {
     static let rowHeight: CGFloat = 30
-    static let maxVisibleRows = 4
-    /// Lists never shrink below this many rows, so both columns stay the same height.
-    static let minVisibleRows = 4
+    static let visibleRows = 4
     private static let inset: CGFloat = 4
-    private static let emptyHeight: CGFloat = 34
-    
+    static let fixedHeight: CGFloat = CGFloat(visibleRows) * rowHeight + inset * 2
+
     var onSelect: ((AudioDeviceID) -> Void)?
     var onDisconnect: ((AudioDeviceID) -> Void)?
 
-    private let emptyMessage: String
     private let scrollView = NSScrollView(frame: .zero)
     private let document = FlippedView(frame: .zero)
     private let emptyLabel = NSTextField(labelWithString: "")
     private var rows: [DeviceRowView] = []
-    private var direction: AudioDirection = .output
-
-    /// Height that shows every row, capped at `maxVisibleRows`; beyond that the list scrolls.
-    var preferredHeight: CGFloat {
-        let visible = min(max(rows.count, Self.minVisibleRows), Self.maxVisibleRows)
-        return CGFloat(visible) * Self.rowHeight + Self.inset * 2
-    }
 
     init(emptyMessage: String) {
-        self.emptyMessage = emptyMessage
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 8
@@ -64,69 +50,33 @@ final class DeviceListView: NSView {
         ])
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    // Layer colors are resolved here, inside the view's own appearance, so light/dark
-    // switches pick up the right tint.
+    // Resolve CGColors in updateLayer() so light/dark appearance switches pick up the new tint.
     override var wantsUpdateLayer: Bool { true }
-
     override func updateLayer() {
         layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
         layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
         layer?.borderWidth = 0.5
     }
-
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
 
-    func setDevices(
-        _ devices: [AudioDevice],
-        selected: AudioDeviceID,
-        direction: AudioDirection,
-        disconnectIDs: Set<AudioDeviceID>,
-        disconnectEnabled: Bool
-    ) {
-        self.direction = direction
-        if devices.map(\.id) == rows.map(\.deviceID) {
-            for (device, row) in zip(devices, rows) {
-                row.apply(
-                    device: device,
-                    direction: direction,
-                    selected: device.id == selected,
-                    showsDisconnect: disconnectIDs.contains(device.id),
-                    disconnectEnabled: disconnectEnabled
-                )
+    func setDevices(_ devices: [AudioDevice], selected: AudioDeviceID, direction: AudioDirection, disconnectIDs: Set<AudioDeviceID>, disconnectEnabled: Bool) {
+        if devices.map(\.id) != rows.map(\.deviceID) {
+            rows.forEach { $0.removeFromSuperview() }
+            rows = devices.map { _ in
+                let row = DeviceRowView(frame: .zero)
+                row.onClick = { [weak self] in self?.onSelect?($0) }
+                row.onDisconnect = { [weak self] in self?.onDisconnect?($0) }
+                document.addSubview(row)
+                return row
             }
-            emptyLabel.isHidden = !devices.isEmpty
-            needsLayout = true
-            return
         }
-
-        for row in rows {
-            row.removeFromSuperview()
-        }
-        rows = devices.map { device in
-            let row = DeviceRowView(frame: .zero)
-            row.apply(
-                device: device,
-                direction: direction,
-                selected: device.id == selected,
-                showsDisconnect: disconnectIDs.contains(device.id),
-                disconnectEnabled: disconnectEnabled
-            )
-            row.onClick = { [weak self] id in
-                self?.onSelect?(id)
-            }
-            row.onDisconnect = { [weak self] id in
-                self?.onDisconnect?(id)
-            }
-            document.addSubview(row)
-            return row
+        for (device, row) in zip(devices, rows) {
+            row.apply(device: device, direction: direction, selected: device.id == selected, showsDisconnect: disconnectIDs.contains(device.id), disconnectEnabled: disconnectEnabled)
         }
         emptyLabel.isHidden = !devices.isEmpty
         needsLayout = true
@@ -134,22 +84,12 @@ final class DeviceListView: NSView {
 
     override func layout() {
         super.layout()
-        layoutRows()
-    }
-
-    private func layoutRows() {
         let width = scrollView.contentView.bounds.width
         guard width > 1 else { return }
         if rows.isEmpty {
-            let height = max(bounds.height, Self.emptyHeight)
-            document.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            let labelHeight: CGFloat = 16
-            emptyLabel.frame = NSRect(
-                x: 8,
-                y: max(0, (height - labelHeight) / 2),
-                width: max(0, width - 16),
-                height: labelHeight
-            )
+            let h = bounds.height
+            document.frame = NSRect(x: 0, y: 0, width: width, height: h)
+            emptyLabel.frame = NSRect(x: 8, y: max(0, (h - 16) / 2), width: max(0, width - 16), height: 16)
             return
         }
         var y = Self.inset
@@ -157,21 +97,18 @@ final class DeviceListView: NSView {
             row.frame = NSRect(x: 0, y: y, width: width, height: Self.rowHeight)
             y += Self.rowHeight
         }
-        let height = max(y + Self.inset, scrollView.contentView.bounds.height)
-        document.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        document.frame = NSRect(x: 0, y: 0, width: width, height: max(y + Self.inset, scrollView.contentView.bounds.height))
     }
 }
 
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
+private final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
 private final class DeviceRowView: NSView {
-    var deviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    var deviceID = AudioDeviceID(kAudioObjectUnknown)
     var onClick: ((AudioDeviceID) -> Void)?
     var onDisconnect: ((AudioDeviceID) -> Void)?
-    private var selected = false
-    private var hovered = false
+    private var selected = false, hovered = false
+    private var appliedSymbol: String?
     private var tracking: NSTrackingArea?
     private let iconView = NSImageView(frame: .zero)
     private let nameField = NSTextField(labelWithString: "")
@@ -184,20 +121,14 @@ private final class DeviceRowView: NSView {
         super.init(frame: frame)
         iconView.imageScaling = .scaleProportionallyDown
         iconView.contentTintColor = .secondaryLabelColor
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
         nameField.font = .systemFont(ofSize: 13)
         nameField.textColor = .labelColor
         nameField.lineBreakMode = .byTruncatingTail
         nameField.maximumNumberOfLines = 1
-        nameField.translatesAutoresizingMaskIntoConstraints = false
         nameField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
         checkView.image = Symbols.image("checkmark", pointSize: 11, weight: .bold, description: "Current device")
         checkView.contentTintColor = .controlAccentColor
         checkView.imageScaling = .scaleProportionallyDown
-        checkView.translatesAutoresizingMaskIntoConstraints = false
-
         disconnectButton.image = Symbols.image("xmark.circle.fill", pointSize: 12, weight: .regular, description: "Disconnect")
         disconnectButton.imagePosition = .imageOnly
         disconnectButton.isBordered = false
@@ -206,29 +137,24 @@ private final class DeviceRowView: NSView {
         disconnectButton.contentTintColor = .tertiaryLabelColor
         disconnectButton.target = self
         disconnectButton.action = #selector(disconnectPressed)
-        disconnectButton.translatesAutoresizingMaskIntoConstraints = false
         disconnectButton.isHidden = true
 
-        addSubview(iconView)
-        addSubview(nameField)
-        addSubview(disconnectButton)
-        addSubview(checkView)
-
+        for v: NSView in [iconView, nameField, disconnectButton, checkView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
-
             nameField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
             nameField.centerYAnchor.constraint(equalTo: centerYAnchor),
             nameField.trailingAnchor.constraint(lessThanOrEqualTo: disconnectButton.leadingAnchor, constant: -4),
-
             disconnectButton.trailingAnchor.constraint(equalTo: checkView.leadingAnchor, constant: -4),
             disconnectButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             disconnectWidth,
             disconnectButton.heightAnchor.constraint(equalToConstant: 16),
-
             checkView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             checkView.centerYAnchor.constraint(equalTo: centerYAnchor),
             checkView.widthAnchor.constraint(equalToConstant: 14),
@@ -236,31 +162,25 @@ private final class DeviceRowView: NSView {
         ])
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func apply(
-        device: AudioDevice,
-        direction: AudioDirection,
-        selected: Bool,
-        showsDisconnect: Bool,
-        disconnectEnabled: Bool
-    ) {
+    func apply(device: AudioDevice, direction: AudioDirection, selected: Bool, showsDisconnect: Bool, disconnectEnabled: Bool) {
         deviceID = device.id
         nameField.stringValue = device.name
         disconnectButton.isHidden = !showsDisconnect
         disconnectButton.isEnabled = disconnectEnabled
         disconnectWidth.constant = showsDisconnect ? 16 : 0
         toolTip = "\(device.name) — \(TransportInfo.label(device.transport))"
-        iconView.image = Symbols.image(
-            TransportInfo.symbol(transport: device.transport, direction: direction),
-            pointSize: 13,
-            weight: .regular,
-            description: nil
-        )
-        setSelected(selected)
+        let sym = TransportInfo.symbol(transport: device.transport, direction: direction)
+        if appliedSymbol != sym {
+            appliedSymbol = sym
+            iconView.image = Symbols.image(sym, pointSize: 13, weight: .regular)
+        }
+        self.selected = selected
+        checkView.isHidden = !selected
+        nameField.font = .systemFont(ofSize: 13, weight: selected ? .medium : .regular)
+        iconView.contentTintColor = selected ? .controlAccentColor : .secondaryLabelColor
+        needsDisplay = true
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(device.name)
@@ -268,14 +188,10 @@ private final class DeviceRowView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 4, dy: 1)
-        if selected {
-            NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
-        } else if hovered {
-            NSColor.labelColor.withAlphaComponent(0.07).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
-        }
+        let color: NSColor? = selected ? .controlAccentColor.withAlphaComponent(0.16) : (hovered ? .labelColor.withAlphaComponent(0.07) : nil)
+        guard let color else { return }
+        color.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 6, yRadius: 6).fill()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -285,15 +201,8 @@ private final class DeviceRowView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let tracking {
-            removeTrackingArea(tracking)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
         addTrackingArea(area)
         tracking = area
     }
@@ -307,40 +216,16 @@ private final class DeviceRowView: NSView {
         hovered = false
         needsDisplay = true
     }
-
     override func mouseDown(with event: NSEvent) {}
-
     override func mouseUp(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(point) else { return }
-        if disconnectWidth.constant > 0, disconnectButton.frame.contains(point) {
-            return
-        }
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt), !(disconnectWidth.constant > 0 && disconnectButton.frame.contains(pt)) else { return }
         onClick?(deviceID)
     }
-
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard super.hitTest(point) != nil else { return nil }
-        let local = convert(point, from: superview)
-        if disconnectWidth.constant > 0, disconnectButton.frame.contains(local) {
-            return disconnectButton
-        }
-        return self
+        return disconnectWidth.constant > 0 && disconnectButton.frame.contains(convert(point, from: superview)) ? disconnectButton : self
     }
-
-    @objc private func disconnectPressed() {
-        onDisconnect?(deviceID)
-    }
-
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
-    private func setSelected(_ selected: Bool) {
-        self.selected = selected
-        checkView.isHidden = !selected
-        nameField.font = .systemFont(ofSize: 13, weight: selected ? .medium : .regular)
-        iconView.contentTintColor = selected ? .controlAccentColor : .secondaryLabelColor
-        needsDisplay = true
-    }
+    @objc private func disconnectPressed() { onDisconnect?(deviceID) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
