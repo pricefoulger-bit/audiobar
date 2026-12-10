@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreAudio
 import Foundation
 import ServiceManagement
@@ -15,6 +16,7 @@ struct AudioModelDeps {
     var registerLogin: () throws -> Void = { try SMAppService.mainApp.register() }
     var unregisterLogin: () throws -> Void = { try SMAppService.mainApp.unregister() }
     var registerHALListeners: Bool = true
+    var deferInitialBluetooth: Bool = true
     var pullOpenDelay: TimeInterval = 0.9
     var pullPollDelay: TimeInterval = 0.4
     var peerReleaseSettleDelay: TimeInterval = 0.25
@@ -22,6 +24,14 @@ struct AudioModelDeps {
 
 @MainActor
 final class AudioModel {
+    private static let controlSelectors: Set<AudioObjectPropertySelector> = [
+        kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+        kAudioDevicePropertyVolumeScalar,
+        kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
+        kAudioDevicePropertyStereoPan,
+        kAudioDevicePropertyMute,
+    ]
+
     private(set) var snapshot = AudioSnapshot()
     var onChange: (() -> Void)?
 
@@ -31,6 +41,11 @@ final class AudioModel {
     nonisolated(unsafe) private var installed: Set<AudioPropertyToken> = []
     private var rejectedListeners: Set<AudioPropertyToken> = []
     private var pendingRefresh: DispatchWorkItem?
+    private var pendingControlSelectors: Set<AudioObjectPropertySelector> = []
+    private var controlRefreshScheduled = false
+    private var pullWaitRetry: DispatchWorkItem?
+    private var pullWakeHandler: (() -> Void)?
+    private var cachedBT: [BluetoothTarget]?
     private var started = false
     private var pullInProgress = false
     private var config = AppConfig(peerHost: "", secret: "")
@@ -40,8 +55,11 @@ final class AudioModel {
 
     init(deps: AudioModelDeps = AudioModelDeps()) {
         self.deps = deps
-        self.listenerBlock = { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.scheduleRefresh() }
+        self.listenerBlock = { [weak self] count, addresses in
+            var sels: [AudioObjectPropertySelector] = []
+            sels.reserveCapacity(Int(count))
+            for i in 0..<Int(count) { sels.append(addresses[i].mSelector) }
+            Task { @MainActor [weak self] in self?.handleHALChange(selectors: sels) }
         }
     }
 
@@ -62,13 +80,45 @@ final class AudioModel {
                 Task { @MainActor [weak self] in self?.disconnectFromPeer(address: address) }
             }
         }
-        refresh()
-        if deps.registerHALListeners {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refresh() }
+        refresh(includeBluetooth: !deps.deferInitialBluetooth)
+        if deps.deferInitialBluetooth {
+            DispatchQueue.main.async { [weak self] in self?.refreshBluetoothOnly() }
         }
     }
 
-    func reload() { refresh() }
+    @discardableResult
+    func reload() -> Bool {
+        deps.audio.invalidateControlCache()
+        return refresh(includeBluetooth: true)
+    }
+
+    func handleHALChange(selectors: [AudioObjectPropertySelector]) {
+        if !selectors.isEmpty && selectors.allSatisfy({ Self.controlSelectors.contains($0) }) {
+            pendingControlSelectors.formUnion(selectors)
+            guard !controlRefreshScheduled else { return }
+            controlRefreshScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let sels = self.pendingControlSelectors
+                self.pendingControlSelectors.removeAll()
+                self.controlRefreshScheduled = false
+                self.refreshControlsOnly(selectors: sels)
+            }
+            return
+        }
+        deps.audio.invalidateControlCache()
+        if let wake = pullWakeHandler, selectors.contains(kAudioHardwarePropertyDevices) {
+            pullWaitRetry?.cancel()
+            pullWaitRetry = nil
+            pullWakeHandler = nil
+            wake()
+            return
+        }
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh(includeBluetooth: true) }
+        pendingRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: work)
+    }
 
     func disconnectCurrentBluetooth() {
         let out = snapshot.outputs.first { $0.id == snapshot.defaultOutputID }
@@ -82,13 +132,15 @@ final class AudioModel {
 
     func disconnectBluetooth(deviceID: AudioDeviceID) {
         guard let device = (snapshot.outputs + snapshot.inputs).first(where: { $0.id == deviceID }) else { return }
-        guard let target = BluetoothClient.resolve(device, targets: deps.btTargets(), uidLookup: deps.audio.deviceUID) else {
+        let targets = deps.btTargets()
+        cachedBT = targets
+        guard let target = BluetoothClient.resolve(device, targets: targets, uidLookup: deps.audio.deviceUID) else {
             setStatus("Couldn't find that Bluetooth device", isError: true)
             return
         }
         if deps.btClose(target.address) {
             setStatus("Disconnected")
-            refresh()
+            refresh(includeBluetooth: true)
         } else {
             setStatus("Couldn't disconnect \(target.name)", isError: true)
         }
@@ -96,6 +148,7 @@ final class AudioModel {
 
     func pullBluetooth(address: String) {
         guard !pullInProgress else { return }
+        if cachedBT == nil { refreshBluetoothOnly() }
         guard let chosen = snapshot.pullCandidates.first(where: { $0.address == address })
             ?? snapshot.pullCandidates.first(where: { $0.address == snapshot.preferredPullAddress }) else {
             setStatus("No Bluetooth device to pull", isError: true)
@@ -113,13 +166,13 @@ final class AudioModel {
     func selectOutput(_ id: AudioDeviceID) {
         guard id != kAudioObjectUnknown, id != snapshot.defaultOutputID else { return }
         deps.audio.setDefaultOutput(id)
-        refresh()
+        refresh(includeBluetooth: false)
     }
 
     func selectInput(_ id: AudioDeviceID) {
         guard id != kAudioObjectUnknown, id != snapshot.defaultInputID else { return }
         deps.audio.setDefaultInput(id)
-        refresh()
+        refresh(includeBluetooth: false)
     }
 
     func setOutputVolume(_ volume: Float) {
@@ -141,7 +194,8 @@ final class AudioModel {
     func setOutputMuted(_ muted: Bool) {
         guard snapshot.outputMuteEnabled else { return }
         deps.audio.setOutputMuted(muted, deviceID: snapshot.defaultOutputID)
-        refresh()
+        snapshot.outputMuted = deps.audio.fastOutputMuted(deviceID: snapshot.defaultOutputID)
+        onChange?()
     }
 
     func setInputVolume(_ volume: Float) {
@@ -172,12 +226,14 @@ final class AudioModel {
     func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
 
     func disconnectFromPeer(address: String) {
-        guard deps.btTargets().contains(where: { $0.address == address }) else {
+        let targets = deps.btTargets()
+        cachedBT = targets
+        guard targets.contains(where: { $0.address == address }) else {
             NSLog("%@", "AudioBar peer asked to disconnect \(address), which is not paired here")
             return
         }
         NSLog("%@", "AudioBar peer asked to disconnect \(address)")
-        if deps.btClose(address) { setStatus("Disconnected"); refresh() }
+        if deps.btClose(address) { setStatus("Disconnected"); refresh(includeBluetooth: true) }
         else { setStatus("Couldn't disconnect.", isError: true) }
     }
 
@@ -192,18 +248,39 @@ final class AudioModel {
         onChange?()
     }
 
-    private func scheduleRefresh() {
-        pendingRefresh?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.refresh() }
-        pendingRefresh = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    func refreshControlsOnly(selectors: Set<AudioObjectPropertySelector>) {
+        var next = snapshot
+        let volChanged = selectors.contains(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+            || selectors.contains(kAudioDevicePropertyVolumeScalar)
+        let balChanged = selectors.contains(kAudioHardwareServiceDeviceProperty_VirtualMainBalance)
+            || selectors.contains(kAudioDevicePropertyStereoPan)
+        let muteChanged = selectors.contains(kAudioDevicePropertyMute)
+        if volChanged {
+            next.outputVolume = deps.audio.fastOutputVolume(deviceID: next.defaultOutputID)
+            if next.inputVolumeEnabled { next.inputVolume = deps.audio.inputControls(deviceID: next.defaultInputID).volume }
+        }
+        if balChanged || (volChanged && next.balanceEnabled) {
+            next.balance = deps.audio.fastOutputBalance(deviceID: next.defaultOutputID)
+        }
+        if muteChanged {
+            next.outputMuted = deps.audio.fastOutputMuted(deviceID: next.defaultOutputID)
+        }
+        if next != snapshot { snapshot = next; onChange?() }
     }
 
-    private func refresh() {
-        let outputs = deps.audio.devices(direction: .output)
-        let inputs = deps.audio.devices(direction: .input)
+    private func refreshBluetoothOnly() {
+        let targets = deps.btTargets()
+        cachedBT = targets
+        var next = snapshot
+        applyBluetoothFields(&next, targets: targets)
+        if next != snapshot { snapshot = next; onChange?() }
+    }
+
+    @discardableResult
+    private func refresh(includeBluetooth: Bool) -> Bool {
         let defOut = deps.audio.defaultOutputDevice()
         let defIn = deps.audio.defaultInputDevice()
+        let (outputs, inputs) = deps.audio.allDevices(defaultOutput: defOut, defaultInput: defIn)
         let outCtrl = deps.audio.outputControls(deviceID: defOut)
         let inCtrl = deps.audio.inputControls(deviceID: defIn)
 
@@ -225,22 +302,24 @@ final class AudioModel {
         next.outputMuteEnabled = outCtrl.muteWritable
         next.inputVolume = inCtrl.volume
         next.inputVolumeEnabled = inCtrl.volumeWritable
-        applyBluetoothFields(&next, outputs: outputs, inputs: inputs, defOut: defOut, defIn: defIn)
+        let targets = includeBluetooth ? deps.btTargets() : (cachedBT ?? [])
+        if includeBluetooth { cachedBT = targets }
+        applyBluetoothFields(&next, targets: targets)
         let previous = snapshot
         snapshot = next
         applyLoginState()
         if deps.registerHALListeners { syncListeners(outputs, inputs, defOut, defIn) }
-        if snapshot != previous { onChange?() }
+        if snapshot != previous { onChange?(); return true }
+        return false
     }
 
-    private func applyBluetoothFields(_ snap: inout AudioSnapshot, outputs: [AudioDevice], inputs: [AudioDevice], defOut: AudioDeviceID, defIn: AudioDeviceID) {
-        let targets = deps.btTargets()
+    private func applyBluetoothFields(_ snap: inout AudioSnapshot, targets: [BluetoothTarget]) {
         let uid = deps.audio.deviceUID
-        if let cur = outputs.first(where: { $0.id == defOut && $0.isBluetooth }),
+        if let cur = snap.outputs.first(where: { $0.id == snap.defaultOutputID && $0.isBluetooth }),
            let t = BluetoothClient.resolve(cur, targets: targets, uidLookup: uid) {
             remember(address: t.address)
         }
-        let btListed = (outputs + inputs).filter(\.isBluetooth)
+        let btListed = (snap.outputs + snap.inputs).filter(\.isBluetooth)
         let candidates = BluetoothClient.pullCandidates(targets: targets, coreAudioNames: btListed.map(\.name))
         snap.pullCandidates = candidates
         snap.preferredPullAddress = preferredAddress(among: candidates)
@@ -251,8 +330,8 @@ final class AudioModel {
         })
         snap.perRowDisconnectIDs = groups.count > 1 ? Set(btListed.map(\.id)) : []
         snap.showColumnDisconnect = snap.perRowDisconnectIDs.isEmpty
-        let outBT = outputs.first { $0.id == defOut }?.isBluetooth ?? false
-        let inBT = inputs.first { $0.id == defIn }?.isBluetooth ?? false
+        let outBT = snap.outputs.first { $0.id == snap.defaultOutputID }?.isBluetooth ?? false
+        let inBT = snap.inputs.first { $0.id == snap.defaultInputID }?.isBluetooth ?? false
         snap.columnDisconnectEnabled = (outBT || inBT) && !pullInProgress
         snap.pullInProgress = pullInProgress
         snap.pullEnabled = !candidates.isEmpty && !pullInProgress
@@ -292,14 +371,15 @@ final class AudioModel {
     }
 
     private func scheduleOpen(_ candidate: PullCandidate, peerNote: String, opensLeft: Int) {
-        if deps.btIsConnected(candidate.address) || coreAudioMatch(candidate) != nil {
+        if deps.btIsConnected(candidate.address) || snapshotMatch(candidate) != nil {
             waitForAudioDevice(candidate, peerNote: peerNote, remaining: 10)
             return
         }
         _ = deps.btOpen(candidate.address)
         DispatchQueue.main.asyncAfter(deadline: .now() + deps.pullOpenDelay) { [weak self] in
             guard let self else { return }
-            if self.deps.btIsConnected(candidate.address) || self.coreAudioMatch(candidate) != nil || opensLeft <= 1 {
+            self.refresh(includeBluetooth: false)
+            if self.deps.btIsConnected(candidate.address) || self.snapshotMatch(candidate) != nil || opensLeft <= 1 {
                 self.waitForAudioDevice(candidate, peerNote: peerNote, remaining: 10)
             } else {
                 self.scheduleOpen(candidate, peerNote: peerNote, opensLeft: opensLeft - 1)
@@ -308,27 +388,34 @@ final class AudioModel {
     }
 
     private func waitForAudioDevice(_ candidate: PullCandidate, peerNote: String, remaining: Int) {
-        refresh()
-        let match = coreAudioMatch(candidate)
+        pullWaitRetry?.cancel()
+        pullWaitRetry = nil
+        pullWakeHandler = nil
+        refresh(includeBluetooth: false)
+        let match = snapshotMatch(candidate)
         let outReady = match?.output != nil, inReady = match?.input != nil
         guard remaining <= 0 || (outReady && inReady) || (outReady && remaining <= 3) else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + deps.pullPollDelay) { [weak self] in
+            let nextStep: () -> Void = { [weak self] in
                 self?.waitForAudioDevice(candidate, peerNote: peerNote, remaining: remaining - 1)
             }
+            pullWakeHandler = nextStep
+            let work = DispatchWorkItem(block: nextStep)
+            pullWaitRetry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + deps.pullPollDelay, execute: work)
             return
         }
         if let out = match?.output { deps.audio.setDefaultOutput(out.id) }
         if let inp = match?.input { deps.audio.setDefaultInput(inp.id) }
         pullInProgress = false
-        refresh()
+        refresh(includeBluetooth: true)
         let ok = outReady || inReady || deps.btIsConnected(candidate.address)
         let msg = ok ? "Connected" : "Couldn't connect."
         setStatus(peerNote.isEmpty ? msg : "\(peerNote). \(msg)", isError: !ok)
     }
 
-    private func coreAudioMatch(_ candidate: PullCandidate) -> (output: AudioDevice?, input: AudioDevice?)? {
-        let out = BluetoothClient.match(candidate, devices: deps.audio.devices(direction: .output), uidLookup: deps.audio.deviceUID)
-        let inp = BluetoothClient.match(candidate, devices: deps.audio.devices(direction: .input), uidLookup: deps.audio.deviceUID)
+    private func snapshotMatch(_ candidate: PullCandidate) -> (output: AudioDevice?, input: AudioDevice?)? {
+        let out = BluetoothClient.match(candidate, devices: snapshot.outputs, uidLookup: deps.audio.deviceUID)
+        let inp = BluetoothClient.match(candidate, devices: snapshot.inputs, uidLookup: deps.audio.deviceUID)
         return (out == nil && inp == nil) ? nil : (out, inp)
     }
 

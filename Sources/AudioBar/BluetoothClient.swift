@@ -28,20 +28,24 @@ enum BluetoothClient {
 
     static func pullCandidates(targets: [BluetoothTarget], coreAudioNames: [String]) -> [PullCandidate] {
         let foldedNames = coreAudioNames.map(foldedAudioName).filter { !$0.isEmpty }
-        return targets.filter { target in
-            if target.isAudio { return true }
-            let name = foldedAudioName(target.name)
-            guard !name.isEmpty else { return false }
-            if foldedNames.contains(name) { return true }
-            guard name.count > 3 else { return false }
-            return foldedNames.contains { $0.count > 3 && ($0.contains(name) || name.contains($0)) }
+        let matched: [(candidate: PullCandidate, isBose: Bool, sortKey: String)] = targets.compactMap { target in
+            let keep: Bool
+            if target.isAudio {
+                keep = true
+            } else {
+                let name = foldedAudioName(target.name)
+                if name.isEmpty { keep = false }
+                else if foldedNames.contains(name) { keep = true }
+                else if name.count > 3 { keep = foldedNames.contains { $0.count > 3 && ($0.contains(name) || name.contains($0)) } }
+                else { keep = false }
+            }
+            guard keep else { return nil }
+            let lower = target.name.lowercased()
+            return (PullCandidate(address: target.address, name: target.name), lower.contains("bose nc 700"), lower)
         }
-        .map { PullCandidate(address: $0.address, name: $0.name) }
-        .sorted { lhs, rhs in
-            let lBose = lhs.name.range(of: "bose nc 700", options: .caseInsensitive) != nil
-            let rBose = rhs.name.range(of: "bose nc 700", options: .caseInsensitive) != nil
-            return lBose != rBose ? lBose : lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        return matched.sorted { lhs, rhs in
+            lhs.isBose != rhs.isBose ? lhs.isBose : lhs.sortKey < rhs.sortKey
+        }.map(\.candidate)
     }
 
     static func resolve(_ device: AudioDevice, targets: [BluetoothTarget], uidLookup: (AudioDeviceID) -> String = { CoreAudioSystem.live.deviceUID($0) }) -> BluetoothTarget? {

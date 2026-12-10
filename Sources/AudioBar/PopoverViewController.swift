@@ -117,8 +117,7 @@ final class PopoverViewController: NSViewController {
     override func viewWillAppear() {
         super.viewWillAppear()
         model.refreshLoginItemStatus()
-        model.reload()
-        render()
+        if !model.reload() { render() }
     }
 
     func render() {

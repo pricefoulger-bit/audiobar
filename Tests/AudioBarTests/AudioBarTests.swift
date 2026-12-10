@@ -523,6 +523,13 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     checkEqual(c14.muted, true, "channel-only mute read")
     let tokens = audio.observationTokens(outputs: outs, inputs: [], defaultOutput: 14, defaultInput: AudioDeviceID(kAudioObjectUnknown))
     check(tokens.contains(AudioPropertyToken(objectID: 14, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1)), "channel-only mute token watched")
+
+    // Opt 3 safety: cached binding invalidates & recovers on capability change
+    hal.setFailWrite(10, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput)
+    hal.setFloat(10, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, value: 0.3, writable: true)
+    audio.setOutputVolume(0.55, balance: 0.5, deviceID: 10)
+    audio.invalidateControlCache(deviceID: 10)
+    checkApprox(audio.outputControls(deviceID: 10).volume ?? -1, 0.7, "cache invalidation re-probes cleanly")
 }
 
 @MainActor
@@ -545,6 +552,7 @@ func testAudioModelAndPopoverLayout() {
     deps.audio = CoreAudioSystem(hal: hal)
     deps.defaults = defaults
     deps.registerHALListeners = false
+    deps.deferInitialBluetooth = false
     deps.loginStatus = { .requiresApproval }
     deps.btTargets = {
         [
@@ -608,6 +616,27 @@ func testAudioModelAndPopoverLayout() {
     } else {
         check(false, "expected mainStack as root subview")
     }
+
+    // Opt 4: deferred BT launch skips btTargets() synchronously during start()
+    var btCalls = 0
+    var deferredDeps = deps
+    deferredDeps.deferInitialBluetooth = true
+    deferredDeps.btTargets = { btCalls += 1; return [] }
+    let deferredModel = AudioModel(deps: deferredDeps)
+    deferredModel.start()
+    checkEqual(btCalls, 0, "deferInitialBluetooth avoids synchronous btTargets during start()")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    checkEqual(btCalls, 1, "deferred btTargets runs asynchronously after launch")
+
+    // Opt 4: control-only HAL change updates volume without touching btTargets()
+    hal.setFloat(30, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput, value: 0.4, writable: true)
+    deferredModel.reload()
+    let btBefore = btCalls
+    hal.setFloat(30, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput, value: 0.75, writable: true)
+    deferredModel.handleHALChange(selectors: [kAudioHardwareServiceDeviceProperty_VirtualMainVolume])
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    checkApprox(deferredModel.snapshot.outputVolume ?? -1, 0.75, "control-only HAL change refreshes volume")
+    checkEqual(btCalls, btBefore, "control-only HAL change skips Bluetooth scan")
 }
 
 @main

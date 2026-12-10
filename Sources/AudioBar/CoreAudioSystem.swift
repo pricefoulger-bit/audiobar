@@ -16,7 +16,7 @@ struct LiveHALBackend: HALBackend {
     }
     func settable(_ id: AudioObjectID, _ addr: AudioObjectPropertyAddress) -> Bool {
         var a = addr, ok = DarwinBoolean(false)
-        return AudioObjectHasProperty(id, &a) && AudioObjectIsPropertySettable(id, &a, &ok) == noErr && ok.boolValue
+        return AudioObjectIsPropertySettable(id, &a, &ok) == noErr && ok.boolValue
     }
     func dataSize(_ id: AudioObjectID, _ addr: AudioObjectPropertyAddress) -> (OSStatus, UInt32) {
         var a = addr, s: UInt32 = 0
@@ -30,15 +30,41 @@ struct LiveHALBackend: HALBackend {
     }
 }
 
+private enum VolumeKind: Sendable { case virtualMain, masterScalar, stereo(AudioObjectPropertyElement, AudioObjectPropertyElement), mono(AudioObjectPropertyElement), none }
+private struct VolumeBinding: Sendable { var kind: VolumeKind; var writable: Bool }
+private enum BalanceKind: Sendable { case virtualMain, stereoPan, channels(AudioObjectPropertyElement, AudioObjectPropertyElement), none }
+private struct BalanceBinding: Sendable { var kind: BalanceKind; var writable: Bool }
+private struct MuteBinding: Sendable { var writable: Bool; var elements: [AudioObjectPropertyElement] }
+private struct ControlKey: Hashable, Sendable { var deviceID: AudioDeviceID; var scope: AudioObjectPropertyScope }
+private struct CachedControls: Sendable { var volume: VolumeBinding; var balance: BalanceBinding; var mute: MuteBinding }
+
+private final class ControlCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [ControlKey: CachedControls] = [:]
+    func get(_ key: ControlKey) -> CachedControls? { lock.withLock { entries[key] } }
+    func set(_ key: ControlKey, _ value: CachedControls) { lock.withLock { entries[key] = value } }
+    func invalidate(deviceID: AudioDeviceID? = nil) {
+        lock.withLock {
+            if let id = deviceID { entries = entries.filter { $0.key.deviceID != id } }
+            else { entries.removeAll() }
+        }
+    }
+}
+
 struct CoreAudioSystem: Sendable {
     static let live = CoreAudioSystem(hal: LiveHALBackend())
     let hal: any HALBackend
+    private let cache = ControlCache()
 
     private static let main = kAudioObjectPropertyElementMain
     private static let sys = AudioObjectID(kAudioObjectSystemObject)
     private static let global = kAudioObjectPropertyScopeGlobal
     private static let outScope = kAudioDevicePropertyScopeOutput
     private static let inScope = kAudioDevicePropertyScopeInput
+
+    init(hal: any HALBackend) { self.hal = hal }
+
+    func invalidateControlCache(deviceID: AudioDeviceID? = nil) { cache.invalidate(deviceID: deviceID) }
 
     private func addr(_ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ el: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: el)
@@ -63,47 +89,100 @@ struct CoreAudioSystem: Sendable {
     }
 
     func devices(direction: AudioDirection) -> [AudioDevice] {
-        let cur = direction == .output ? defaultOutputDevice() : defaultInputDevice()
-        let listed = allDeviceIDs().compactMap { makeDevice($0, direction: direction, currentDefault: cur) }
-        return Self.disambiguate(Self.sortDevices(listed))
+        let pair = allDevices(defaultOutput: defaultOutputDevice(), defaultInput: defaultInputDevice())
+        return direction == .output ? pair.outputs : pair.inputs
+    }
+
+    func allDevices(defaultOutput: AudioDeviceID, defaultInput: AudioDeviceID) -> (outputs: [AudioDevice], inputs: [AudioDevice]) {
+        var outs: [AudioDevice] = [], ins: [AudioDevice] = []
+        outs.reserveCapacity(8); ins.reserveCapacity(8)
+        for id in allDeviceIDs() {
+            let hasOut = hasStreams(id, Self.outScope), hasIn = hasStreams(id, Self.inScope)
+            guard hasOut || hasIn else { continue }
+            let isCurOut = hasOut && id == defaultOutput && defaultOutput != kAudioObjectUnknown
+            let isCurIn = hasIn && id == defaultInput && defaultInput != kAudioObjectUnknown
+            let transport: UInt32 = read(kAudioDevicePropertyTransportType, objectID: id) ?? 0
+            var globalAllowed: Bool?
+            func checkGlobal() -> Bool {
+                if let g = globalAllowed { return g }
+                let hidden = (read(kAudioDevicePropertyIsHidden, objectID: id) ?? UInt32(0)) != 0
+                let sub = AudioClassID(read(kAudioObjectPropertyClass, objectID: id) ?? UInt32(0)) == kAudioSubDeviceClassID
+                let alive = (read(kAudioDevicePropertyDeviceIsAlive, objectID: id) ?? UInt32(1)) != 0
+                let ok = !hidden && !sub && transport != kAudioDeviceTransportTypeAutoAggregate && alive
+                globalAllowed = ok
+                return ok
+            }
+            let includeOut = hasOut && (isCurOut || (checkGlobal() && canBeDefault(id, Self.outScope)))
+            let includeIn = hasIn && (isCurIn || (checkGlobal() && canBeDefault(id, Self.inScope)))
+            guard includeOut || includeIn else { continue }
+            let name = readString(kAudioObjectPropertyName, objectID: id).flatMap { $0.isEmpty ? nil : $0 }
+                ?? readString(kAudioDevicePropertyDeviceUID, objectID: id).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown device"
+            let dev = AudioDevice(id: id, name: name, transport: transport)
+            if includeOut { outs.append(dev) }
+            if includeIn { ins.append(dev) }
+        }
+        return (Self.disambiguate(Self.sortDevices(outs)), Self.disambiguate(Self.sortDevices(ins)))
     }
 
     func outputControls(deviceID id: AudioDeviceID) -> (volume: Float?, volumeWritable: Bool, balance: Float?, balanceWritable: Bool, muted: Bool, muteWritable: Bool) {
         guard id != kAudioObjectUnknown else { return (nil, false, nil, false, false, false) }
-        let vb = volumeBinding(id, Self.outScope), bb = balanceBinding(id, Self.outScope, vb), m = muteState(id, Self.outScope)
-        return (readVolume(id, Self.outScope, vb), vb.writable, readBalance(id, Self.outScope, bb), bb.writable, m.value, m.writable)
+        let c = cachedControls(id, Self.outScope)
+        return (readVolume(id, Self.outScope, c.volume), c.volume.writable, readBalance(id, Self.outScope, c.balance), c.balance.writable, readMuted(id, Self.outScope, c.mute), c.mute.writable)
     }
 
     func inputControls(deviceID id: AudioDeviceID) -> (volume: Float?, volumeWritable: Bool) {
         guard id != kAudioObjectUnknown else { return (nil, false) }
-        let vb = volumeBinding(id, Self.inScope)
-        return (readVolume(id, Self.inScope, vb), vb.writable)
+        let c = cachedControls(id, Self.inScope)
+        return (readVolume(id, Self.inScope, c.volume), c.volume.writable)
     }
 
-    func setOutputVolume(_ volume: Float, balance: Float, deviceID: AudioDeviceID) { setVolume(volume, balance: balance, scope: Self.outScope, deviceID: deviceID) }
-    func setInputVolume(_ volume: Float, deviceID: AudioDeviceID) { setVolume(volume, balance: nil, scope: Self.inScope, deviceID: deviceID) }
+    func fastOutputVolume(deviceID id: AudioDeviceID) -> Float? {
+        id == kAudioObjectUnknown ? nil : readVolume(id, Self.outScope, cachedControls(id, Self.outScope).volume)
+    }
+
+    func fastOutputMuted(deviceID id: AudioDeviceID) -> Bool {
+        id == kAudioObjectUnknown ? false : readMuted(id, Self.outScope, cachedControls(id, Self.outScope).mute)
+    }
+
+    func fastOutputBalance(deviceID id: AudioDeviceID) -> Float? {
+        id == kAudioObjectUnknown ? nil : readBalance(id, Self.outScope, cachedControls(id, Self.outScope).balance)
+    }
+
+    func setOutputVolume(_ volume: Float, balance: Float, deviceID: AudioDeviceID) { setVolume(volume, balance: balance, scope: Self.outScope, deviceID: deviceID, retry: true) }
+    func setInputVolume(_ volume: Float, deviceID: AudioDeviceID) { setVolume(volume, balance: nil, scope: Self.inScope, deviceID: deviceID, retry: true) }
 
     func setBalance(_ pan: Float, deviceID id: AudioDeviceID) {
-        guard id != kAudioObjectUnknown else { return }
-        let vb = volumeBinding(id, Self.outScope), bb = balanceBinding(id, Self.outScope, vb)
-        guard bb.writable else { return }
-        switch bb.kind {
-        case .virtualMain: _ = write(kAudioHardwareServiceDeviceProperty_VirtualMainBalance, scope: Self.outScope, value: Float32(clampUnit(pan)), objectID: id, label: "set balance")
-        case .stereoPan: _ = write(kAudioDevicePropertyStereoPan, scope: Self.outScope, value: Float32(clampUnit(pan)), objectID: id, label: "set balance")
-        case .channels(let l, let r):
-            let g = StereoMix.channelGains(volume: readVolume(id, Self.outScope, vb) ?? 1, pan: pan)
-            _ = write(kAudioDevicePropertyVolumeScalar, scope: Self.outScope, element: l, value: Float32(clampUnit(g.left)), objectID: id, label: "set balance")
-            _ = write(kAudioDevicePropertyVolumeScalar, scope: Self.outScope, element: r, value: Float32(clampUnit(g.right)), objectID: id, label: "set balance")
-        case .none: break
-        }
+        setBalance(pan, deviceID: id, retry: true)
     }
 
-    func setOutputMuted(_ muted: Bool, deviceID id: AudioDeviceID) {
+    private func setBalance(_ pan: Float, deviceID id: AudioDeviceID, retry: Bool) {
         guard id != kAudioObjectUnknown else { return }
-        let state = muteState(id, Self.outScope)
-        guard state.writable else { return }
+        let c = cachedControls(id, Self.outScope)
+        guard c.balance.writable else { return }
+        let ok: Bool
+        switch c.balance.kind {
+        case .virtualMain: ok = write(kAudioHardwareServiceDeviceProperty_VirtualMainBalance, scope: Self.outScope, value: Float32(clampUnit(pan)), objectID: id, label: "set balance")
+        case .stereoPan: ok = write(kAudioDevicePropertyStereoPan, scope: Self.outScope, value: Float32(clampUnit(pan)), objectID: id, label: "set balance")
+        case .channels(let l, let r):
+            let g = StereoMix.channelGains(volume: readVolume(id, Self.outScope, c.volume) ?? 1, pan: pan)
+            let okL = write(kAudioDevicePropertyVolumeScalar, scope: Self.outScope, element: l, value: Float32(clampUnit(g.left)), objectID: id, label: "set balance")
+            let okR = write(kAudioDevicePropertyVolumeScalar, scope: Self.outScope, element: r, value: Float32(clampUnit(g.right)), objectID: id, label: "set balance")
+            ok = okL && okR
+        case .none: return
+        }
+        if !ok && retry { invalidateControlCache(deviceID: id); setBalance(pan, deviceID: id, retry: false) }
+    }
+
+    func setOutputMuted(_ muted: Bool, deviceID id: AudioDeviceID) { setOutputMuted(muted, deviceID: id, retry: true) }
+
+    private func setOutputMuted(_ muted: Bool, deviceID id: AudioDeviceID, retry: Bool) {
+        guard id != kAudioObjectUnknown else { return }
+        let m = cachedControls(id, Self.outScope).mute
+        guard m.writable else { return }
         let v: UInt32 = muted ? 1 : 0
-        for el in state.elements { _ = write(kAudioDevicePropertyMute, scope: Self.outScope, element: el, value: v, objectID: id, label: "set mute") }
+        var ok = true
+        for el in m.elements { ok = write(kAudioDevicePropertyMute, scope: Self.outScope, element: el, value: v, objectID: id, label: "set mute") && ok }
+        if !ok && retry { invalidateControlCache(deviceID: id); setOutputMuted(muted, deviceID: id, retry: false) }
     }
 
     func observationTokens(outputs: [AudioDevice], inputs: [AudioDevice], defaultOutput: AudioDeviceID, defaultInput: AudioDeviceID) -> Set<AudioPropertyToken> {
@@ -133,37 +212,44 @@ struct CoreAudioSystem: Sendable {
         }
     }
 
-    private func setVolume(_ volume: Float, balance: Float?, scope: AudioObjectPropertyScope, deviceID id: AudioDeviceID) {
-        guard id != kAudioObjectUnknown else { return }
+    private func cachedControls(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> CachedControls {
+        let key = ControlKey(deviceID: id, scope: scope)
+        if let hit = cache.get(key) { return hit }
         let vb = volumeBinding(id, scope)
-        guard vb.writable else { return }
-        let v = Float32(clampUnit(volume))
-        switch vb.kind {
-        case .virtualMain: _ = write(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: scope, value: v, objectID: id, label: "set volume")
-        case .masterScalar: _ = write(kAudioDevicePropertyVolumeScalar, scope: scope, value: v, objectID: id, label: "set volume")
-        case .stereo(let l, let r):
-            let g = balance.map { StereoMix.channelGains(volume: v, pan: $0) } ?? (left: v, right: v)
-            _ = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, value: Float32(clampUnit(g.left)), objectID: id, label: "set volume")
-            _ = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, value: Float32(clampUnit(g.right)), objectID: id, label: "set volume")
-        case .mono(let el): _ = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: el, value: v, objectID: id, label: "set volume")
-        case .none: break
-        }
+        let bb = balanceBinding(id, scope, vb)
+        let mb = scope == Self.outScope ? muteBinding(id, scope) : MuteBinding(writable: false, elements: [])
+        let entry = CachedControls(volume: vb, balance: bb, mute: mb)
+        cache.set(key, entry)
+        return entry
     }
 
-    private func makeDevice(_ id: AudioDeviceID, direction: AudioDirection, currentDefault: AudioDeviceID) -> AudioDevice? {
-        let (st, sz) = hal.dataSize(id, addr(kAudioDevicePropertyStreams, direction.scope))
-        guard st == noErr, Int(sz) / MemoryLayout<AudioStreamID>.size > 0 else { return nil }
-        let transport: UInt32 = read(kAudioDevicePropertyTransportType, objectID: id) ?? 0
-        if id != currentDefault || currentDefault == kAudioObjectUnknown {
-            let hidden = (read(kAudioDevicePropertyIsHidden, objectID: id) ?? UInt32(0)) != 0
-            let sub = AudioClassID(read(kAudioObjectPropertyClass, objectID: id) ?? UInt32(0)) == kAudioSubDeviceClassID
-            let alive = (read(kAudioDevicePropertyDeviceIsAlive, objectID: id) ?? UInt32(1)) != 0
-            let canDef = (read(kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: direction.scope, objectID: id) ?? UInt32(1)) != 0
-            if hidden || sub || transport == kAudioDeviceTransportTypeAutoAggregate || !alive || !canDef { return nil }
+    private func setVolume(_ volume: Float, balance: Float?, scope: AudioObjectPropertyScope, deviceID id: AudioDeviceID, retry: Bool) {
+        guard id != kAudioObjectUnknown else { return }
+        let vb = cachedControls(id, scope).volume
+        guard vb.writable else { return }
+        let v = Float32(clampUnit(volume))
+        let ok: Bool
+        switch vb.kind {
+        case .virtualMain: ok = write(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: scope, value: v, objectID: id, label: "set volume")
+        case .masterScalar: ok = write(kAudioDevicePropertyVolumeScalar, scope: scope, value: v, objectID: id, label: "set volume")
+        case .stereo(let l, let r):
+            let g = balance.map { StereoMix.channelGains(volume: v, pan: $0) } ?? (left: v, right: v)
+            let okL = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, value: Float32(clampUnit(g.left)), objectID: id, label: "set volume")
+            let okR = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, value: Float32(clampUnit(g.right)), objectID: id, label: "set volume")
+            ok = okL && okR
+        case .mono(let el): ok = write(kAudioDevicePropertyVolumeScalar, scope: scope, element: el, value: v, objectID: id, label: "set volume")
+        case .none: return
         }
-        let name = readString(kAudioObjectPropertyName, objectID: id).flatMap { $0.isEmpty ? nil : $0 }
-            ?? readString(kAudioDevicePropertyDeviceUID, objectID: id).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown device"
-        return AudioDevice(id: id, name: name, transport: transport)
+        if !ok && retry { invalidateControlCache(deviceID: id); setVolume(volume, balance: balance, scope: scope, deviceID: id, retry: false) }
+    }
+
+    private func hasStreams(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> Bool {
+        let (st, sz) = hal.dataSize(id, addr(kAudioDevicePropertyStreams, scope))
+        return st == noErr && Int(sz) / MemoryLayout<AudioStreamID>.size > 0
+    }
+
+    private func canBeDefault(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> Bool {
+        (read(kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: scope, objectID: id) ?? UInt32(1)) != 0
     }
 
     private static func sortDevices(_ devices: [AudioDevice]) -> [AudioDevice] {
@@ -189,11 +275,6 @@ struct CoreAudioSystem: Sendable {
         return ids
     }
 
-    private enum VolumeKind { case virtualMain, masterScalar, stereo(AudioObjectPropertyElement, AudioObjectPropertyElement), mono(AudioObjectPropertyElement), none }
-    private struct VolumeBinding { var kind: VolumeKind; var writable: Bool }
-    private enum BalanceKind { case virtualMain, stereoPan, channels(AudioObjectPropertyElement, AudioObjectPropertyElement), none }
-    private struct BalanceBinding { var kind: BalanceKind; var writable: Bool }
-
     private func volumeBinding(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> VolumeBinding {
         let virt = addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope)
         if hal.has(id, virt) { return VolumeBinding(kind: .virtualMain, writable: hal.settable(id, virt)) }
@@ -218,40 +299,43 @@ struct CoreAudioSystem: Sendable {
         return BalanceBinding(kind: .none, writable: false)
     }
 
+    private func muteBinding(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> MuteBinding {
+        let p = preferredStereoChannels(id, scope)
+        var seen = Set<AudioObjectPropertyElement>()
+        let els = [Self.main, p.0, p.1, 1, 2].filter { seen.insert($0).inserted && hal.has(id, addr(kAudioDevicePropertyMute, scope, $0)) }
+        guard let first = els.first else { return MuteBinding(writable: false, elements: []) }
+        let used = first == Self.main ? [Self.main] : els
+        let w = used.contains { hal.settable(id, addr(kAudioDevicePropertyMute, scope, $0)) }
+        return MuteBinding(writable: w, elements: used)
+    }
+
     private func readVolume(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope, _ b: VolumeBinding) -> Float? {
         switch b.kind {
-        case .virtualMain: return read(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: scope, objectID: id)
-        case .masterScalar: return read(kAudioDevicePropertyVolumeScalar, scope: scope, objectID: id)
+        case .virtualMain: return read(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: scope, objectID: id, checkExists: false)
+        case .masterScalar: return read(kAudioDevicePropertyVolumeScalar, scope: scope, objectID: id, checkExists: false)
         case .stereo(let l, let r):
-            guard let lv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, objectID: id),
-                  let rv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, objectID: id) else { return nil }
+            guard let lv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, objectID: id, checkExists: false),
+                  let rv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, objectID: id, checkExists: false) else { return nil }
             return StereoMix.volumeAndPan(left: lv, right: rv).volume
-        case .mono(let el): return read(kAudioDevicePropertyVolumeScalar, scope: scope, element: el, objectID: id)
+        case .mono(let el): return read(kAudioDevicePropertyVolumeScalar, scope: scope, element: el, objectID: id, checkExists: false)
         case .none: return nil
         }
     }
 
     private func readBalance(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope, _ b: BalanceBinding) -> Float? {
         switch b.kind {
-        case .virtualMain: return (read(kAudioHardwareServiceDeviceProperty_VirtualMainBalance, scope: scope, objectID: id) as Float32?).map(clampUnit)
-        case .stereoPan: return (read(kAudioDevicePropertyStereoPan, scope: scope, objectID: id) as Float32?).map(clampUnit)
+        case .virtualMain: return (read(kAudioHardwareServiceDeviceProperty_VirtualMainBalance, scope: scope, objectID: id, checkExists: false) as Float32?).map(clampUnit)
+        case .stereoPan: return (read(kAudioDevicePropertyStereoPan, scope: scope, objectID: id, checkExists: false) as Float32?).map(clampUnit)
         case .channels(let l, let r):
-            guard let lv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, objectID: id),
-                  let rv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, objectID: id) else { return nil }
+            guard let lv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: l, objectID: id, checkExists: false),
+                  let rv: Float32 = read(kAudioDevicePropertyVolumeScalar, scope: scope, element: r, objectID: id, checkExists: false) else { return nil }
             return StereoMix.volumeAndPan(left: lv, right: rv).pan
         case .none: return nil
         }
     }
 
-    private func muteState(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> (value: Bool, writable: Bool, elements: [AudioObjectPropertyElement]) {
-        let p = preferredStereoChannels(id, scope)
-        var seen = Set<AudioObjectPropertyElement>()
-        let els = [Self.main, p.0, p.1, 1, 2].filter { seen.insert($0).inserted && hal.has(id, addr(kAudioDevicePropertyMute, scope, $0)) }
-        guard let first = els.first else { return (false, false, []) }
-        let used = first == Self.main ? [Self.main] : els
-        let val = used.contains { (read(kAudioDevicePropertyMute, scope: scope, element: $0, objectID: id) ?? UInt32(0)) != 0 }
-        let w = used.contains { hal.settable(id, addr(kAudioDevicePropertyMute, scope, $0)) }
-        return (val, w, used)
+    private func readMuted(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope, _ m: MuteBinding) -> Bool {
+        m.elements.contains { (read(kAudioDevicePropertyMute, scope: scope, element: $0, objectID: id, checkExists: false) ?? UInt32(0)) != 0 }
     }
 
     private func scalarChannels(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> [AudioObjectPropertyElement] {
@@ -262,7 +346,6 @@ struct CoreAudioSystem: Sendable {
 
     private func preferredStereoChannels(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> (AudioObjectPropertyElement, AudioObjectPropertyElement) {
         let a = addr(kAudioDevicePropertyPreferredChannelsForStereo, scope)
-        guard hal.has(id, a) else { return (1, 2) }
         var ch = (AudioObjectPropertyElement(0), AudioObjectPropertyElement(0))
         var size = UInt32(MemoryLayout<(AudioObjectPropertyElement, AudioObjectPropertyElement)>.size)
         let st = withUnsafeMutablePointer(to: &ch) { hal.get(id, a, &size, UnsafeMutableRawPointer($0)) }
@@ -283,7 +366,7 @@ struct CoreAudioSystem: Sendable {
         if hal.has(id, addr(sel, scope, el)) { tokens.insert(AudioPropertyToken(objectID: id, selector: sel, scope: scope, element: el)) }
     }
 
-    private func read<T>(_ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain, objectID: AudioObjectID, checkExists: Bool = true) -> T? {
+    private func read<T>(_ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain, objectID: AudioObjectID, checkExists: Bool = false) -> T? {
         let a = addr(sel, scope, element)
         if checkExists && !hal.has(objectID, a) { return nil }
         var size = UInt32(MemoryLayout<T>.size)
@@ -301,7 +384,6 @@ struct CoreAudioSystem: Sendable {
 
     private func readString(_ sel: AudioObjectPropertySelector, objectID: AudioObjectID) -> String? {
         let a = addr(sel)
-        guard hal.has(objectID, a) else { return nil }
         var unmanaged: Unmanaged<CFString>?, size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let st = withUnsafeMutablePointer(to: &unmanaged) { hal.get(objectID, a, &size, UnsafeMutableRawPointer($0)) }
         guard st == noErr, let unmanaged else { return nil }
