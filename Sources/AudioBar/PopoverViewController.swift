@@ -187,7 +187,6 @@ final class PopoverViewController: NSViewController {
         pullPicker.isHidden = s.pullCandidates.count < 2; pullPicker.isEnabled = s.pullEnabled; pullButton.isEnabled = s.pullEnabled
     }
 
-    // Self-held width constraints survive detachesHiddenViews; constraints to the stack do not.
     private func add(_ view: NSView, to stack: NSStackView, width: CGFloat) {
         view.translatesAutoresizingMaskIntoConstraints = false
         view.widthAnchor.constraint(equalToConstant: width).isActive = true

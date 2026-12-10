@@ -1,5 +1,4 @@
 #!/bin/bash
-# Build, install to ~/Applications, and launch AudioBar.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
