@@ -59,7 +59,10 @@ final class DeviceListView: NSView {
         layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
         layer?.borderWidth = 0.5
     }
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 
     func setDevices(_ devices: [AudioDevice], selected: AudioDeviceID, direction: AudioDirection, disconnectIDs: Set<AudioDeviceID>, disconnectEnabled: Bool) {
         if devices.map(\.id) != rows.map(\.deviceID) {
@@ -191,7 +194,10 @@ private final class DeviceRowView: NSView {
         NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 6, yRadius: 6).fill()
     }
 
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -201,8 +207,15 @@ private final class DeviceRowView: NSView {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        needsDisplay = true
+    }
     override func mouseDown(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)

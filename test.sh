@@ -10,7 +10,7 @@ case "${ARCH}" in
   *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;;
 esac
 
-# Static invariants (Clue #21: never request mic access or start audio IO; Bug #4: IPv6 install regex)
+# Static invariants: valid plist, no microphone usage key, no audio-IO start APIs
 plutil -lint "${ROOT}/Support/Info.plist" >/dev/null
 if grep -q "NSMicrophoneUsageDescription" "${ROOT}/Support/Info.plist"; then
   echo "FAIL: Info.plist must not contain NSMicrophoneUsageDescription" >&2
@@ -20,15 +20,25 @@ if grep -rnE "AudioDeviceStart|AudioDeviceCreateIOProcID|AVAudioEngine" "${ROOT}
   echo "FAIL: AudioBar must never start audio IO" >&2
   exit 1
 fi
-bash -c '
-  regex="^[A-Za-z0-9][A-Za-z0-9.:-]*$"
-  for ok in "mac-mini" "100.64.1.2" "fd7a:115c:a1e0::1" "mac-mini.ts.net"; do
-    [[ "$ok" =~ $regex ]] || { echo "FAIL: host regex rejected valid $ok" >&2; exit 1; }
-  done
-  for bad in "bad host" "host;rm" "-leading" ""; do
-    [[ -n "$bad" && "$bad" =~ $regex ]] && { echo "FAIL: host regex accepted invalid $bad" >&2; exit 1; } || true
-  done
-'
+
+# Test actual install.sh host validation (rejects bad hosts before build.sh runs) and verify its regex accepts valid IPv4/IPv6/hostnames
+for bad in "bad host" "host;rm" "-leading"; do
+  if "${ROOT}/install.sh" "${bad}" >/dev/null 2>&1; then
+    echo "FAIL: install.sh accepted invalid host '${bad}'" >&2
+    exit 1
+  fi
+done
+INSTALL_REGEX="$(sed -n 's/.*! "\${PEER_HOST}" =~ \([^ ]*\) \]\];.*/\1/p' "${ROOT}/install.sh")"
+if [[ -z "${INSTALL_REGEX}" ]]; then
+  echo "FAIL: could not extract PEER_HOST regex from install.sh" >&2
+  exit 1
+fi
+for ok in "mac-mini" "100.64.1.2" "fd7a:115c:a1e0::1" "mac-mini.ts.net"; do
+  if ! [[ "${ok}" =~ ${INSTALL_REGEX} ]]; then
+    echo "FAIL: install.sh regex '${INSTALL_REGEX}' rejected valid host '${ok}'" >&2
+    exit 1
+  fi
+done
 
 TEST_BIN="${ROOT}/build/AudioBarTests"
 mkdir -p "${ROOT}/build"

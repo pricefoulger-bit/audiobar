@@ -40,7 +40,7 @@ private func checkApprox(_ actual: Float, _ expected: Float, tol: Float = 0.002,
     }
 }
 
-// MARK: - Mock HAL Backend
+// MARK: - Strict Mock HAL Backend
 
 private struct PropKey: Hashable {
     var objectID: AudioObjectID
@@ -57,6 +57,7 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     private var deviceList: [AudioDeviceID] = []
     private var streams: [PropKey: Int] = [:]
     private var stereoPairs: [PropKey: (UInt32, UInt32)] = [:]
+    private var shortReads: [PropKey: UInt32] = [:]
     private var settable: Set<PropKey> = []
     private var failWrite: Set<PropKey> = []
     private(set) var writeLog: [PropKey] = []
@@ -65,7 +66,14 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         lock.withLock { deviceList = ids }
     }
 
-    func setUInt32(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain, value: UInt32, writable: Bool = true) {
+    func setUInt32(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        value: UInt32,
+        writable: Bool = true
+    ) {
         let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
         lock.withLock {
             uint32s[key] = value
@@ -73,12 +81,43 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         }
     }
 
-    func setFloat(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain, value: Float32, writable: Bool = true) {
+    func setFloat(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        value: Float32,
+        writable: Bool = true
+    ) {
         let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
         lock.withLock {
             floats[key] = value
             if writable { settable.insert(key) } else { settable.remove(key) }
         }
+    }
+
+    func removeFloat(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) {
+        let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
+        lock.withLock {
+            floats.removeValue(forKey: key)
+            settable.remove(key)
+        }
+    }
+
+    func setShortRead(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        bytes: UInt32
+    ) {
+        let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
+        lock.withLock { shortReads[key] = bytes }
     }
 
     func setString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, value: String) {
@@ -91,17 +130,37 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         lock.withLock { streams[key] = count }
     }
 
-    func setFailWrite(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) {
+    func setStereoPair(_ obj: AudioObjectID, scope: AudioObjectPropertyScope, pair: (UInt32, UInt32)) {
+        let key = PropKey(objectID: obj, selector: kAudioDevicePropertyPreferredChannelsForStereo, scope: scope, element: kAudioObjectPropertyElementMain)
+        lock.withLock { stereoPairs[key] = pair }
+    }
+
+    func setFailWrite(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) {
         let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
         lock.withLock { _ = failWrite.insert(key) }
     }
 
-    func getUInt32(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> UInt32? {
+    func getUInt32(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) -> UInt32? {
         let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
         return lock.withLock { uint32s[key] }
     }
 
-    func getFloat(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> Float32? {
+    func getFloat(
+        _ obj: AudioObjectID,
+        _ sel: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) -> Float32? {
         let key = PropKey(objectID: obj, selector: sel, scope: scope, element: element)
         return lock.withLock { floats[key] }
     }
@@ -136,10 +195,16 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         if inputs > 0 { setStreams(id, scope: kAudioDevicePropertyScopeInput, count: inputs) }
     }
 
+    func removeDevice(_ id: AudioDeviceID) {
+        lock.withLock { deviceList.removeAll { $0 == id } }
+    }
+
     func has(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
-            if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices { return true }
+            if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices {
+                return true
+            }
             return uint32s[key] != nil || floats[key] != nil || strings[key] != nil || streams[key] != nil || stereoPairs[key] != nil
         }
     }
@@ -165,6 +230,10 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     func get(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress, _ size: inout UInt32, _ data: UnsafeMutableRawPointer) -> OSStatus {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
+            if let shortBytes = shortReads[key] {
+                size = shortBytes
+                return noErr
+            }
             if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices {
                 let bytes = deviceList.count * MemoryLayout<AudioDeviceID>.size
                 guard Int(size) >= bytes else { return kAudioHardwareBadPropertySizeError }
@@ -176,19 +245,23 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
             }
             if let val = uint32s[key] {
                 data.storeBytes(of: val, as: UInt32.self)
+                size = UInt32(MemoryLayout<UInt32>.size)
                 return noErr
             }
             if let val = floats[key] {
                 data.storeBytes(of: val, as: Float32.self)
+                size = UInt32(MemoryLayout<Float32>.size)
                 return noErr
             }
             if let str = strings[key] {
                 let cf = Unmanaged.passRetained(str as CFString)
                 data.storeBytes(of: cf, as: Unmanaged<CFString>.self)
+                size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
                 return noErr
             }
             if let pair = stereoPairs[key] {
                 data.storeBytes(of: pair, as: (UInt32, UInt32).self)
+                size = UInt32(MemoryLayout<(UInt32, UInt32)>.size)
                 return noErr
             }
             return kAudioHardwareUnknownPropertyError
@@ -200,23 +273,24 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         return lock.withLock {
             writeLog.append(key)
             if failWrite.contains(key) { return kAudioHardwareUnsupportedOperationError }
-            if size == UInt32(MemoryLayout<Float32>.size) && floats[key] != nil {
+            guard settable.contains(key) else { return kAudioHardwareUnknownPropertyError }
+            if size == UInt32(MemoryLayout<Float32>.size), floats[key] != nil {
                 floats[key] = data.load(as: Float32.self)
                 return noErr
             }
-            if size == UInt32(MemoryLayout<UInt32>.size) {
+            if size == UInt32(MemoryLayout<UInt32>.size), uint32s[key] != nil {
                 uint32s[key] = data.load(as: UInt32.self)
                 return noErr
             }
-            return noErr
+            return kAudioHardwareUnknownPropertyError
         }
     }
 }
 
 // MARK: - Tests
 
-@MainActor func testAudioTypesAndStereoMix() {
-    // Bug #3: clampUnit NaN & infinity safety
+@MainActor
+func testAudioTypesAndStereoMix() {
     checkEqual(clampUnit(.nan), 0, "clampUnit(.nan)")
     checkEqual(clampUnit(.infinity), 1, "clampUnit(.infinity)")
     checkEqual(clampUnit(-.infinity), 0, "clampUnit(-.infinity)")
@@ -224,12 +298,10 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     checkEqual(clampUnit(1.5), 1, "clampUnit(1.5)")
     checkEqual(clampUnit(0.42), 0.42, "clampUnit(0.42)")
 
-    // Bug #3: statusToolTip with NaN does not trap
     var snap = AudioSnapshot()
     snap.outputVolume = .nan
     checkEqual(snap.statusToolTip, "AudioBar — 0%", "NaN tooltip safe")
 
-    // Clue #20: statusSymbol thresholds
     snap = AudioSnapshot()
     checkEqual(snap.statusSymbol, "speaker.wave.2.fill", "nil volume symbol")
     snap.outputMuted = true
@@ -245,7 +317,6 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     snap.outputVolume = 0.9
     checkEqual(snap.statusSymbol, "speaker.wave.3.fill", "high volume")
 
-    // StereoMix roundtrips
     let center = StereoMix.channelGains(volume: 0.8, pan: 0.5)
     checkApprox(center.left, 0.8)
     checkApprox(center.right, 0.8)
@@ -267,7 +338,8 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     checkApprox(nanMix.right, 0)
 }
 
-@MainActor func testBluetoothAddress() {
+@MainActor
+func testBluetoothAddress() {
     checkEqual(BluetoothAddress.normalize("4C:87:5D:9E:2C:FA"), "4c-87-5d-9e-2c-fa")
     checkEqual(BluetoothAddress.normalize(" 4c-87-5d-9e-2c-fa \n"), "4c-87-5d-9e-2c-fa")
     checkEqual(BluetoothAddress.normalize("4c 87 5d 9e 2c fa"), "4c-87-5d-9e-2c-fa")
@@ -275,20 +347,17 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     checkEqual(BluetoothAddress.normalize("zz:87:5d:9e:2c:fa"), "")
     checkEqual(BluetoothAddress.dashedUpper("4c:87:5d:9e:2c:fa"), "4C-87-5D-9E-2C-FA")
 
-    // Valid embedded MACs
     checkEqual(BluetoothAddress.first(in: "AppleBT-4c-87-5d-9e-2c-fa:output"), "4c-87-5d-9e-2c-fa")
     checkEqual(BluetoothAddress.first(in: "bt:4C:87:5D:9E:2C:FA/sco"), "4c-87-5d-9e-2c-fa")
-
-    // Bug #7: reject mixed separators and hex substrings
     checkEqual(BluetoothAddress.first(in: "aa:bb-cc:dd-ee:ff"), nil, "mixed separators rejected")
     checkEqual(BluetoothAddress.first(in: "1122:33:44:55:66:7788"), nil, "hex-embedded MAC rejected")
 }
 
-@MainActor func testAppConfig() {
+@MainActor
+func testAppConfig() {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("audiobar-test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: dir) }
 
-    // Auto-generate secret + 0o600 permissions
     let first = AppConfig.load(in: dir)
     check(!first.secret.isEmpty, "auto-generated secret non-empty")
     checkEqual(first.peerHost, "")
@@ -297,27 +366,25 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     let perms = (attrs?[.posixPermissions] as? NSNumber)?.intValue
     checkEqual(perms, 0o600, "secret file mode 0600")
 
-    // Reload picks up mirrored secret when config.json missing
     let mirrored = AppConfig.load(in: dir)
     checkEqual(mirrored.secret, first.secret, "mirror secret preserved")
 
-    // Reads config.json host + secret (including IPv6)
     let json = #"{"peerHost":"fd7a:115c:a1e0::1","secret":"my-secret-123"}"#
     try? json.data(using: .utf8)?.write(to: dir.appendingPathComponent("config.json"))
     let loaded = AppConfig.load(in: dir)
     checkEqual(loaded.peerHost, "fd7a:115c:a1e0::1")
     checkEqual(loaded.secret, "my-secret-123")
 
-    // Bug #5: HTTP header injection rejected by sanitizedHost
     checkEqual(AppConfig.sanitizedHost("evil\r\nX-Injected: 1"), "", "CRLF injection rejected")
     checkEqual(AppConfig.sanitizedHost("bad host"), "", "space rejected")
     checkEqual(AppConfig.sanitizedHost("100.64.1.2"), "100.64.1.2")
-    checkEqual(AppConfig.sanitizedHost("fd7a:115c::1"), "fd7a:115c::1")
+    checkEqual(AppConfig.sanitizedHost("fd7a:115c:a1e0::1"), "fd7a:115c:a1e0::1")
 }
 
-@MainActor func testBluetoothClient() {
-    // Bug #6: exact folded match prevents AirPods vs AirPods Pro collision
+@MainActor
+func testBluetoothClient() {
     check(BluetoothClient.sameAudioName("Bose NC 700 Headphones", "Bose NC 700 Hands-Free"), "same headset folded")
+    check(BluetoothClient.sameAudioName("Price's Bose NC 700 Headphones", "Bose NC 700"), "owner possessive prefix folded")
     check(!BluetoothClient.sameAudioName("AirPods", "AirPods Pro"), "AirPods != AirPods Pro")
 
     let airpods = BluetoothTarget(address: "aa-aa-aa-aa-aa-01", name: "AirPods", isAudio: true)
@@ -329,12 +396,34 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     let resolvedPro = BluetoothClient.resolve(devPro, targets: [airpods, airpodsPro], uidLookup: { _ in "no-mac" })
     checkEqual(resolvedPro?.address, airpodsPro.address, "resolve picks exact AirPods Pro over AirPods")
 
-    // Unambiguous prefix variant still resolves
+    // Gavel P1 #4: lone "AirPods" must NOT match "AirPods Pro"
+    let loneMismatch = BluetoothClient.resolve(devPro, targets: [airpods], uidLookup: { _ in "no-mac" })
+    checkEqual(loneMismatch, nil, "lone AirPods does not match AirPods Pro")
+
+    // Owner possessive prefix resolves cleanly
     let devBosePrefixed = AudioDevice(id: 2, name: "Price's Bose NC 700 Headphones", transport: kAudioDeviceTransportTypeBluetooth)
     let resolvedBose = BluetoothClient.resolve(devBosePrefixed, targets: [airpods, bose], uidLookup: { _ in "no-mac" })
-    checkEqual(resolvedBose?.address, bose.address, "unambiguous prefix resolves")
+    checkEqual(resolvedBose?.address, bose.address, "owner possessive prefix resolves")
 
-    // Match candidate prefers exact over substring
+    // Gavel P1 #4: conflicting UID address must be excluded from name fallback
+    let conflictingMatch = BluetoothClient.match(
+        PullCandidate(address: "aa-aa-aa-aa-aa-01", name: "AirPods"),
+        devices: [AudioDevice(id: 10, name: "AirPods", transport: kAudioDeviceTransportTypeBluetooth)],
+        uidLookup: { _ in "AppleBT-bb-bb-bb-bb-bb-02" }
+    )
+    checkEqual(conflictingMatch, nil, "conflicting UID excluded from name fallback")
+
+    // Gavel P1 #4: duplicate exact names without UID are ambiguous and return nil
+    let dupMatch = BluetoothClient.match(
+        PullCandidate(address: "aa-aa-aa-aa-aa-01", name: "AirPods"),
+        devices: [
+            AudioDevice(id: 10, name: "AirPods", transport: kAudioDeviceTransportTypeBluetooth),
+            AudioDevice(id: 11, name: "AirPods", transport: kAudioDeviceTransportTypeBluetooth),
+        ],
+        uidLookup: { _ in "no-mac" }
+    )
+    checkEqual(dupMatch, nil, "duplicate exact names without UID rejected")
+
     let matchedPro = BluetoothClient.match(
         PullCandidate(address: "aa-aa-aa-aa-aa-02", name: "AirPods Pro"),
         devices: [
@@ -345,38 +434,42 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     )
     checkEqual(matchedPro?.id, 11, "match picks exact AirPods Pro")
 
-    // pullCandidates ignores 1-char non-audio name & puts Bose NC 700 first
     let candidates = BluetoothClient.pullCandidates(targets: [airpods, airpodsPro, bose, tiny], coreAudioNames: ["AirPods"])
     checkEqual(candidates.map(\.address), [bose.address, airpods.address, airpodsPro.address], "pullCandidates order and filter")
 }
 
-@MainActor func testPeerServiceProtocolAndLoopback() {
-    // Bug #1: negative Content-Length must NOT crash
-    let negReq = Data("POST /disconnect HTTP/1.1\r\nContent-Length: -10\r\n\r\n".utf8)
-    checkEqual(PeerService.parseRequest(negReq), nil, "negative Content-Length rejected safely")
+@MainActor
+func testPeerServiceProtocolAndSocketPair() {
+    // Gavel P1 #1: Int.max, Int.min, huge decimal, negative, malformed Content-Length must NOT crash
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\n".utf8)), nil, "Int.max rejected without overflow")
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: -9223372036854775808\r\n\r\n".utf8)), nil, "Int.min rejected")
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n".utf8)), nil, "oversized decimal rejected")
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: -10\r\n\r\n".utf8)), nil, "negative rejected")
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: abc\r\n\r\n".utf8)), nil, "non-numeric rejected")
+    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: 9000\r\n\r\n".utf8)), nil, ">8192 rejected")
 
-    // Malformed / oversized Content-Length
-    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: abc\r\n\r\n".utf8)), nil)
-    checkEqual(PeerService.parseRequest(Data("POST /disconnect HTTP/1.1\r\nContent-Length: 9000\r\n\r\n".utf8)), nil)
-
-    // Bug #2: non-zero startIndex Data slice
     let padded = Data("XXXXPOST /disconnect?x=1 HTTP/1.1\r\nX-AudioBar-Secret: s1\r\nContent-Length: 2\r\n\r\n{}".utf8)
-    let slice = padded.subdata(in: 4..<padded.count)
     let rawSlice = padded[4...]
-    checkEqual(PeerService.parseRequest(slice)?.path, "/disconnect")
+    checkEqual(PeerService.parseRequest(rawSlice)?.path, "/disconnect")
     checkEqual(PeerService.parseRequest(rawSlice)?.body, Data("{}".utf8), "non-zero startIndex slice")
 
-    // Bug #4: IPv6 Host bracketing & hostsToTry skipping .local on IPs/FQDNs
-    let req6 = String(decoding: PeerService.requestData(host: "fd7a:115c::1", port: 47653, secret: "s", body: Data()), as: UTF8.self)
-    check(req6.contains("Host: [fd7a:115c::1]:47653\r\n"), "IPv6 Host header bracketed")
+    let req6 = String(decoding: PeerService.requestData(host: "fd7a:115c:a1e0::1", port: 47653, secret: "s", body: Data()), as: UTF8.self)
+    check(req6.contains("Host: [fd7a:115c:a1e0::1]:47653\r\n"), "IPv6 Host header bracketed")
     checkEqual(PeerService.hostsToTry(for: "mac-mini"), ["mac-mini", "mac-mini.local"])
     checkEqual(PeerService.hostsToTry(for: "100.64.1.2"), ["100.64.1.2"])
-    checkEqual(PeerService.hostsToTry(for: "fd7a:115c::1"), ["fd7a:115c::1"])
+    checkEqual(PeerService.hostsToTry(for: "fd7a:115c:a1e0::1"), ["fd7a:115c:a1e0::1"])
     checkEqual(PeerService.hostsToTry(for: "mac-mini.ts.net"), ["mac-mini.ts.net"])
 
-    // Tailscale IPv4 & IPv6 CIDR checks
-    func ipv4(_ s: String) -> in_addr { var a = in_addr(); _ = s.withCString { inet_pton(AF_INET, $0, &a) }; return a }
-    func ipv6(_ s: String) -> in6_addr { var a = in6_addr(); _ = s.withCString { inet_pton(AF_INET6, $0, &a) }; return a }
+    func ipv4(_ s: String) -> in_addr {
+        var a = in_addr()
+        _ = s.withCString { inet_pton(AF_INET, $0, &a) }
+        return a
+    }
+    func ipv6(_ s: String) -> in6_addr {
+        var a = in6_addr()
+        _ = s.withCString { inet_pton(AF_INET6, $0, &a) }
+        return a
+    }
     check(PeerService.isTailscaleIPv4(ipv4("100.64.0.1")))
     check(PeerService.isTailscaleIPv4(ipv4("100.127.255.254")))
     check(!PeerService.isTailscaleIPv4(ipv4("100.63.255.255")))
@@ -384,17 +477,17 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     check(!PeerService.isTailscaleIPv4(ipv4("127.0.0.1")))
     check(PeerService.isTailscaleIPv6(ipv6("fd7a:115c:a1e0::1")))
     check(PeerService.isTailscaleIPv6(ipv6("::ffff:100.64.5.6")))
+    // Gavel P2 #8: fd7a::/16 outside Tailscale /48 must be rejected
+    check(!PeerService.isTailscaleIPv6(ipv6("fd7a:dead:beef::1")), "non-Tailscale fd7a::/16 rejected")
     check(!PeerService.isTailscaleIPv6(ipv6("::1")))
     check(!PeerService.isTailscaleIPv6(ipv6("fd7b::1")))
     check(!PeerService.isTailscaleIPv6(ipv6("::ffff:192.168.1.1")))
 
-    // Constant-time secret check
     check(PeerService.secretsMatch("abc123", "abc123"))
     check(!PeerService.secretsMatch("abc123", "abc124"))
     check(!PeerService.secretsMatch("", ""))
 
-    // In-process socketpair HTTP integration tests (runs deterministically in sandbox & CI; Bugs #1, #13)
-    func exchangeViaSocketPair(_ raw: String, service: PeerService, peer: sockaddr_storage) -> String {
+    func exchangeViaSocketPair(_ raw: String, service: PeerService, peer: sockaddr_storage, closePeerEarly: Bool = false) -> String {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return "" }
         defer { close(fds[0]); close(fds[1]) }
@@ -403,8 +496,13 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
             if let base = ptr.baseAddress { _ = send(fds[0], base, ptr.count, 0) }
         }
         _ = shutdown(fds[0], SHUT_WR)
+        if closePeerEarly {
+            close(fds[0])
+            fds[0] = -1
+        }
         service.handle(client: fds[1], peer: peer)
         _ = shutdown(fds[1], SHUT_WR)
+        if closePeerEarly { return "survived" }
         var buf = [UInt8](repeating: 0, count: 1024)
         let n = recv(fds[0], &buf, buf.count, 0)
         return n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
@@ -424,48 +522,62 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         return storage
     }
 
-    let service = PeerService()
-    let disconnectedSem = DispatchSemaphore(value: 0)
-    final class Box: @unchecked Sendable { var value = "" }
-    let receivedBox = Box()
-    let started = service.start(port: 0, secret: "topsecret") { addr in
-        receivedBox.value = addr
-        disconnectedSem.signal()
+    final class DisconnectTracker: @unchecked Sendable {
+        let lock = NSLock()
+        var address = ""
+        var completed = false
+        var shouldSucceed = true
     }
-    check(started && service.boundPort > 0, "PeerService starts on ephemeral port")
+
+    let tracker = DisconnectTracker()
+    var service: PeerService? = PeerService()
+    weak let weakService = service
+    let started = service!.start(port: 0, secret: "topsecret") { addr, reply in
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
+            let ok = tracker.lock.withLock {
+                tracker.address = addr
+                tracker.completed = true
+                return tracker.shouldSucceed
+            }
+            reply(ok)
+        }
+    }
+    check(started && service!.boundPort > 0, "PeerService starts on ephemeral port")
 
     let tsPeer = makePeer("100.64.10.20")
     let lanPeer = makePeer("192.168.1.50")
-
-    // 1) Non-Tailscale peer -> 403 Forbidden
     let body = #"{"address":"4C:87:5D:9E:2C:FA"}"#
     let validReq = "POST /disconnect HTTP/1.1\r\nX-AudioBar-Secret: topsecret\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-    check(exchangeViaSocketPair(validReq, service: service, peer: lanPeer).hasPrefix("HTTP/1.1 403"), "non-Tailscale peer gets 403")
 
-    // 2) Pre-auth negative Content-Length -> 400 Bad Request immediately (no crash, no 2s stall)
-    let negResp = exchangeViaSocketPair("POST /disconnect HTTP/1.1\r\nContent-Length: -10\r\n\r\n", service: service, peer: tsPeer)
-    check(negResp.hasPrefix("HTTP/1.1 400"), "negative Content-Length returns 400")
+    check(exchangeViaSocketPair(validReq, service: service!, peer: lanPeer).hasPrefix("HTTP/1.1 403"), "non-Tailscale peer gets 403")
+    check(exchangeViaSocketPair("POST /disconnect HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\n", service: service!, peer: tsPeer).hasPrefix("HTTP/1.1 400"), "Int.max returns 400 safely")
+    check(exchangeViaSocketPair("POST /disconnect HTTP/1.1\r\nContent-Length: -10\r\n\r\n", service: service!, peer: tsPeer).hasPrefix("HTTP/1.1 400"), "negative Content-Length returns 400")
+    check(exchangeViaSocketPair("GET /health HTTP/1.1\r\nX-AudioBar-Secret: topsecret\r\n\r\n", service: service!, peer: tsPeer).hasPrefix("HTTP/1.1 404"), "wrong path returns 404")
+    check(exchangeViaSocketPair("POST /disconnect HTTP/1.1\r\nX-AudioBar-Secret: wrong\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", service: service!, peer: tsPeer).hasPrefix("HTTP/1.1 401"), "wrong secret returns 401")
 
-    // 3) Wrong path -> 404 Not Found
-    let badPath = exchangeViaSocketPair("GET /health HTTP/1.1\r\nX-AudioBar-Secret: topsecret\r\n\r\n", service: service, peer: tsPeer)
-    check(badPath.hasPrefix("HTTP/1.1 404"), "wrong path returns 404")
+    // Gavel P1 #3: SO_NOSIGPIPE prevents SIGPIPE crash when client closes early
+    checkEqual(exchangeViaSocketPair(validReq, service: service!, peer: lanPeer, closePeerEarly: true), "survived", "SO_NOSIGPIPE survives closed peer")
 
-    // 4) Wrong secret -> 401 Unauthorized
-    let badAuth = exchangeViaSocketPair("POST /disconnect HTTP/1.1\r\nX-AudioBar-Secret: wrong\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)", service: service, peer: tsPeer)
-    check(badAuth.hasPrefix("HTTP/1.1 401"), "wrong secret returns 401")
-
-    // 5) Valid Tailscale request -> 200 OK + normalized MAC callback
-    let okResp = exchangeViaSocketPair(validReq, service: service, peer: tsPeer)
+    // Gavel P1 #2: 200 OK only returned AFTER disconnect finishes
+    let okResp = exchangeViaSocketPair(validReq, service: service!, peer: tsPeer)
     check(okResp.hasPrefix("HTTP/1.1 200"), "valid request returns 200")
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    _ = disconnectedSem.wait(timeout: .now() + 1)
-    checkEqual(receivedBox.value, "4c-87-5d-9e-2c-fa", "callback received normalized MAC")
+    check(tracker.lock.withLock { tracker.completed }, "disconnect completed BEFORE 200 OK sent")
+    checkEqual(tracker.lock.withLock { tracker.address }, "4c-87-5d-9e-2c-fa", "callback received normalized MAC")
 
-    service.stop()
-    checkEqual(service.boundPort, 0, "stop clears boundPort")
+    // Gavel P1 #2: failed disconnect returns 500, not 200
+    tracker.lock.withLock { tracker.shouldSucceed = false }
+    let failResp = exchangeViaSocketPair(validReq, service: service!, peer: tsPeer)
+    check(failResp.hasPrefix("HTTP/1.1 500"), "failed disconnect returns 500")
+
+    // Gavel P2 #8: stop() + drop last reference deallocates PeerService (no acceptLoop strong-self leak)
+    service!.stop()
+    checkEqual(service!.boundPort, 0, "stop clears boundPort")
+    service = nil
+    check(weakService == nil, "PeerService deallocates cleanly after stop")
 }
 
-@MainActor func testCoreAudioSystemWithMockHAL() {
+@MainActor
+func testCoreAudioSystemWithMockHAL() {
     let hal = MockHAL()
     let sys = AudioObjectID(kAudioObjectSystemObject)
     hal.addDevice(id: 10, name: "MacBook Speakers", transport: kAudioDeviceTransportTypeBuiltIn, outputs: 1, inputs: 0)
@@ -476,19 +588,18 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     hal.addDevice(id: 15, name: "Dead", transport: kAudioDeviceTransportTypeUSB, outputs: 1, alive: false)
     hal.addDevice(id: 16, name: "CantDefault", transport: kAudioDeviceTransportTypeUSB, outputs: 1, canBeDefaultOut: false)
     hal.addDevice(id: 20, name: "MacBook Mic", transport: kAudioDeviceTransportTypeBuiltIn, outputs: 0, inputs: 1)
-    hal.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 10)
-    hal.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 20)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 10, writable: true)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultSystemOutputDevice, value: 10, writable: true)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 20, writable: true)
 
     let audio = CoreAudioSystem(hal: hal)
     let outs = audio.devices(direction: .output)
     checkEqual(outs.map(\.id), [10, 14], "filtering excludes hidden/sub/autoAgg/dead/cantDefault, keeps built-in + user aggregate")
 
-    // Clue #17: setDefaultOutput sets system output & survives system-output failure
     hal.setFailWrite(sys, kAudioHardwarePropertyDefaultSystemOutputDevice)
     audio.setDefaultOutput(14)
     checkEqual(hal.getUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice), 14, "main output switched even if system output write fails")
 
-    // Bug #12: disambiguate colliding identical name + transport
     let dupes = CoreAudioSystem.disambiguate([
         AudioDevice(id: 1, name: "USB Audio CODEC", transport: kAudioDeviceTransportTypeUSB),
         AudioDevice(id: 2, name: "USB Audio CODEC", transport: kAudioDeviceTransportTypeUSB),
@@ -502,10 +613,8 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         "MacBook Pro (USB)",
     ], "disambiguate handles same-transport collisions")
 
-    // Clue #19: volume/balance fallback priority (virtualMain -> masterScalar -> stereo -> mono -> none)
     hal.setFloat(10, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput, value: 0.7, writable: true)
     hal.setFloat(10, kAudioHardwareServiceDeviceProperty_VirtualMainBalance, scope: kAudioDevicePropertyScopeOutput, value: 0.4, writable: true)
-    // Clue #18: main mute overrides channel mute
     hal.setUInt32(10, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: kAudioObjectPropertyElementMain, value: 0, writable: true)
     hal.setUInt32(10, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 1, writable: true)
     let c10 = audio.outputControls(deviceID: 10)
@@ -513,34 +622,39 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     checkApprox(c10.balance ?? -1, 0.4)
     checkEqual(c10.muted, false, "main mute overrides channel mute")
 
-    // Stereo per-channel fallback & channel-only mute listener (Clues #18, #19)
     hal.setFloat(14, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 0.8, writable: true)
     hal.setFloat(14, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: 2, value: 0.4, writable: true)
     hal.setUInt32(14, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 1, writable: true)
+    hal.setStereoPair(14, scope: kAudioDevicePropertyScopeOutput, pair: (1, 2))
     let c14 = audio.outputControls(deviceID: 14)
     checkApprox(c14.volume ?? -1, 0.8, "stereo fallback volume")
     checkApprox(c14.balance ?? -1, 0.25, "stereo fallback balance")
     checkEqual(c14.muted, true, "channel-only mute read")
     let tokens = audio.observationTokens(outputs: outs, inputs: [], defaultOutput: 14, defaultInput: AudioDeviceID(kAudioObjectUnknown))
     check(tokens.contains(AudioPropertyToken(objectID: 14, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1)), "channel-only mute token watched")
+    check(tokens.contains(AudioPropertyToken(objectID: 14, selector: kAudioDevicePropertyPreferredChannelsForStereo, scope: kAudioDevicePropertyScopeOutput, element: kAudioObjectPropertyElementMain)), "preferred stereo channel topology watched")
 
-    // Opt 3 safety: cached binding invalidates & recovers on capability change
-    hal.setFailWrite(10, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput)
+    // Gavel P2 #5 & #9: Genuine automatic cache recovery WITHOUT manual invalidation
+    hal.removeFloat(10, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput)
     hal.setFloat(10, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, value: 0.3, writable: true)
     audio.setOutputVolume(0.55, balance: 0.5, deviceID: 10)
-    audio.invalidateControlCache(deviceID: 10)
-    checkApprox(audio.outputControls(deviceID: 10).volume ?? -1, 0.7, "cache invalidation re-probes cleanly")
+    checkApprox(hal.getFloat(10, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput) ?? -1, 0.55, "stale cache auto-invalidated and wrote fallback VolumeScalar")
+    checkApprox(audio.fastOutputVolume(deviceID: 10) ?? -1, 0.55, "fastOutputVolume reads recovered fallback")
+
+    // Gavel P2 #5: Short HAL read returns nil instead of uninitialized memory
+    hal.setShortRead(10, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, bytes: 2)
+    checkEqual(audio.fastOutputVolume(deviceID: 10), nil, "short read returns nil safely")
 }
 
 @MainActor
 func testAudioModelAndPopoverLayout() {
     let hal = MockHAL()
     let sys = AudioObjectID(kAudioObjectSystemObject)
-    // Bug #8: single unresolved BT headset with separate output & input IDs
     hal.addDevice(id: 30, name: "Mystery Headset Headphones", uid: "no-mac-out", transport: kAudioDeviceTransportTypeBluetooth, outputs: 1, inputs: 0)
     hal.addDevice(id: 31, name: "Mystery Headset Hands-Free", uid: "no-mac-in", transport: kAudioDeviceTransportTypeBluetooth, outputs: 0, inputs: 1)
-    hal.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 30)
-    hal.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 31)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 30, writable: true)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultSystemOutputDevice, value: 30, writable: true)
+    hal.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 31, writable: true)
 
     let suiteName = "audiobar-test-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
@@ -566,18 +680,19 @@ func testAudioModelAndPopoverLayout() {
     deps.loadConfig = { AppConfig(peerHost: "mac-mini", secret: "sec") }
     deps.askPeer = { _, _, _, cb in cb(.unreachable) }
     deps.pullOpenDelay = 0.01
-    deps.pullPollDelay = 0.01
-    deps.peerReleaseSettleDelay = 0
+    deps.pullPollDelay = 0.02
+    deps.pullWaitTimeout = 0.20
+    deps.pullOutputOnlyGrace = 0.10
+    deps.peerReleaseSettleDelay = 0.02
 
     let model = AudioModel(deps: deps)
     model.start()
 
-    // Bug #8: single unresolved headset should NOT trigger per-row disconnect
     check(model.snapshot.perRowDisconnectIDs.isEmpty, "single unresolved BT headset stays in column disconnect mode")
     check(model.snapshot.showColumnDisconnect, "showColumnDisconnect true")
     check(model.snapshot.columnDisconnectEnabled, "columnDisconnectEnabled true")
 
-    // Bug #11: "No Bluetooth device to pull" sets statusIsError = true
+    // No Bluetooth candidates marks statusIsError
     var emptyDeps = deps
     emptyDeps.btTargets = { [] }
     let emptyModel = AudioModel(deps: emptyDeps)
@@ -586,57 +701,107 @@ func testAudioModelAndPopoverLayout() {
     checkEqual(emptyModel.snapshot.statusText, "No Bluetooth device to pull")
     checkEqual(emptyModel.snapshot.statusIsError, true, "no-device pull marks statusIsError")
 
-    // Bug #9 & #10: Pull completes when peer is unreachable and restores columnDisconnectEnabled
+    // Unreachable peer fallback + columnDisconnectEnabled restoration
     model.pullBluetooth(address: "aa-bb-cc-dd-ee-01")
     checkEqual(model.snapshot.pullInProgress, true)
     checkEqual(model.snapshot.columnDisconnectEnabled, false)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.30))
     checkEqual(model.snapshot.pullInProgress, false, "pull finishes")
     checkEqual(model.snapshot.columnDisconnectEnabled, true, "columnDisconnectEnabled restored after pull")
     check(openedAddresses.contains("aa-bb-cc-dd-ee-01"), "local connect attempted despite unreachable peer")
 
-    // Clues #15, #16 & Bug #11: PopoverViewController layout with picker + buttons + note + error status
+    // Gavel P2 #6 & #9: .released handoff + stale snapshot refresh + HAL notification burst doesn't cut deadline
+    let hal2 = MockHAL()
+    hal2.addDevice(id: 40, name: "Built-in", transport: kAudioDeviceTransportTypeBuiltIn, outputs: 1, inputs: 1)
+    hal2.addDevice(id: 41, name: "Bose NC 700", uid: "AppleBT-aa-bb-cc-dd-ee-01", transport: kAudioDeviceTransportTypeBluetooth, outputs: 1, inputs: 0)
+    hal2.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 40, writable: true)
+    hal2.setUInt32(sys, kAudioHardwarePropertyDefaultSystemOutputDevice, value: 40, writable: true)
+    hal2.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 40, writable: true)
+
+    var opened2: [String] = []
+    var relDeps = deps
+    relDeps.audio = CoreAudioSystem(hal: hal2)
+    relDeps.askPeer = { _, _, _, cb in cb(.released) }
+    relDeps.btOpen = { addr in opened2.append(addr); return true }
+    relDeps.btIsConnected = { _ in false }
+    relDeps.pullWaitTimeout = 0.25
+    relDeps.pullOutputOnlyGrace = 0.15
+    relDeps.pullPollDelay = 0.03
+    let relModel = AudioModel(deps: relDeps)
+    relModel.start()
+    // Remove device 41 from HAL without refreshing relModel so relModel's snapshot is STALE
+    hal2.removeDevice(41)
+    relModel.pullBluetooth(address: "aa-bb-cc-dd-ee-01")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+    check(opened2.contains("aa-bb-cc-dd-ee-01"), "stale snapshot does not skip btOpen")
+    // Send 15 unrelated HAL device-list bursts — monotonic deadline must NOT expire prematurely
+    for _ in 0..<15 {
+        relModel.handleHALChange(selectors: [kAudioHardwarePropertyDevices])
+    }
+    checkEqual(relModel.snapshot.pullInProgress, true, "HAL bursts do not exhaust monotonic wait deadline")
+    // Now headset arrives on HAL (output + input)
+    hal2.addDevice(id: 42, name: "Bose NC 700", uid: "AppleBT-aa-bb-cc-dd-ee-01", transport: kAudioDeviceTransportTypeBluetooth, outputs: 1, inputs: 1)
+    relModel.handleHALChange(selectors: [kAudioHardwarePropertyDevices])
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    checkEqual(relModel.snapshot.pullInProgress, false, "pull completes immediately when audio endpoint arrives")
+    checkEqual(relModel.snapshot.defaultOutputID, 42, "new BT output selected as default")
+    checkEqual(relModel.snapshot.defaultInputID, 42, "new BT input selected as default")
+    checkEqual(relModel.snapshot.statusText, "Other Mac released it. Connected")
+
+    // Gavel P2 #9: AppKit layout non-intersection AND hide/show width preservation cycle
     _ = NSApplication.shared
     let vc = PopoverViewController(model: model)
     _ = vc.view
-    model.setStatus("No Bluetooth device to pull", isError: true)
-    vc.render()
-    vc.view.layoutSubtreeIfNeeded()
-    checkEqual(vc.preferredContentSize.width, Layout.width, "popover width matches Layout.width")
-    check(vc.preferredContentSize.height > 200, "popover height fits visible content")
-    // Verify no overlapping arranged subviews in mainStack
-    if let mainStack = vc.view.subviews.first as? NSStackView {
-        let visible = mainStack.arrangedSubviews.filter { !$0.isHidden }
-        check(visible.count >= 5, "all optional rows visible during layout test")
-        for sub in visible {
-            let aligned = sub.alignmentRect(forFrame: sub.frame)
-            check(aligned.height > 0, "arranged subview \(type(of: sub)) has positive height (got \(aligned))")
-            check(abs(aligned.width - Layout.contentWidth) < 1.0, "arranged subview \(type(of: sub)) keeps contentWidth \(Layout.contentWidth) (got \(aligned.width))")
+    func verifyLayout(_ phase: String) {
+        vc.render()
+        vc.view.frame = NSRect(origin: .zero, size: vc.preferredContentSize)
+        vc.view.layoutSubtreeIfNeeded()
+        checkEqual(vc.preferredContentSize.width, Layout.width, "\(phase): width matches Layout.width")
+        check(vc.preferredContentSize.height > 200, "\(phase): height fits content")
+        guard let mainStack = vc.view.subviews.first as? NSStackView else {
+            check(false, "\(phase): expected mainStack")
+            return
         }
-    } else {
-        check(false, "expected mainStack as root subview")
+        let visible = mainStack.arrangedSubviews.filter { !$0.isHidden }
+        for (i, sub) in visible.enumerated() {
+            let aligned = sub.alignmentRect(forFrame: sub.frame)
+            check(aligned.height > 0, "\(phase): \(type(of: sub)) positive height")
+            check(abs(aligned.width - Layout.contentWidth) < 1.0, "\(phase): \(type(of: sub)) keeps contentWidth")
+            for j in (i + 1)..<visible.count {
+                let other = visible[j].alignmentRect(forFrame: visible[j].frame)
+                check(!aligned.intersects(other), "\(phase): subview \(i) does not overlap subview \(j)")
+            }
+        }
     }
+    model.setStatus("No Bluetooth device to pull", isError: true)
+    verifyLayout("visible-all")
+    model.setStatus("", isError: false)
+    verifyLayout("status-hidden")
+    model.setStatus("Re-shown status", isError: false)
+    verifyLayout("status-reshown")
 
-    // Opt 4: deferred BT launch skips btTargets() synchronously during start()
+    // Deferred BT launch + control-only HAL update (including read-only input volume)
     var btCalls = 0
     var deferredDeps = deps
     deferredDeps.deferInitialBluetooth = true
     deferredDeps.btTargets = { btCalls += 1; return [] }
     let deferredModel = AudioModel(deps: deferredDeps)
     deferredModel.start()
-    checkEqual(btCalls, 0, "deferInitialBluetooth avoids synchronous btTargets during start()")
+    checkEqual(btCalls, 0, "deferInitialBluetooth skips sync btTargets during start()")
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    checkEqual(btCalls, 1, "deferred btTargets runs asynchronously after launch")
+    checkEqual(btCalls, 1, "deferred btTargets runs asynchronously after start()")
 
-    // Opt 4: control-only HAL change updates volume without touching btTargets()
     hal.setFloat(30, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput, value: 0.4, writable: true)
+    hal.setFloat(31, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeInput, value: 0.25, writable: false)
     deferredModel.reload()
     let btBefore = btCalls
     hal.setFloat(30, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput, value: 0.75, writable: true)
+    hal.setFloat(31, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeInput, value: 0.60, writable: false)
     deferredModel.handleHALChange(selectors: [kAudioHardwareServiceDeviceProperty_VirtualMainVolume])
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    checkApprox(deferredModel.snapshot.outputVolume ?? -1, 0.75, "control-only HAL change refreshes volume")
-    checkEqual(btCalls, btBefore, "control-only HAL change skips Bluetooth scan")
+    checkApprox(deferredModel.snapshot.outputVolume ?? -1, 0.75, "control-only HAL updates output volume")
+    checkApprox(deferredModel.snapshot.inputVolume ?? -1, 0.60, "control-only HAL updates read-only input volume")
+    checkEqual(btCalls, btBefore, "control-only HAL skips Bluetooth scan")
 }
 
 @main
@@ -647,7 +812,7 @@ struct AudioBarTestsMain {
         testBluetoothAddress()
         testAppConfig()
         testBluetoothClient()
-        testPeerServiceProtocolAndLoopback()
+        testPeerServiceProtocolAndSocketPair()
         testCoreAudioSystemWithMockHAL()
         testAudioModelAndPopoverLayout()
         print("AudioBarTests: \(passed) passed, \(failed) failed")

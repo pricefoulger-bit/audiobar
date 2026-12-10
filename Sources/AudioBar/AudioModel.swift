@@ -19,6 +19,8 @@ struct AudioModelDeps {
     var deferInitialBluetooth: Bool = true
     var pullOpenDelay: TimeInterval = 0.9
     var pullPollDelay: TimeInterval = 0.4
+    var pullWaitTimeout: TimeInterval = 4.0
+    var pullOutputOnlyGrace: TimeInterval = 2.8
     var peerReleaseSettleDelay: TimeInterval = 0.25
 }
 
@@ -58,15 +60,21 @@ final class AudioModel {
         self.listenerBlock = { [weak self] count, addresses in
             var sels: [AudioObjectPropertySelector] = []
             sels.reserveCapacity(Int(count))
-            for i in 0..<Int(count) { sels.append(addresses[i].mSelector) }
-            Task { @MainActor [weak self] in self?.handleHALChange(selectors: sels) }
+            for i in 0..<Int(count) {
+                sels.append(addresses[i].mSelector)
+            }
+            Task { @MainActor [weak self] in
+                self?.handleHALChange(selectors: sels)
+            }
         }
     }
 
     deinit {
         peer.stop()
         if let block = listenerBlock {
-            for token in installed { Self.removeHALListener(token, queue: listenerQueue, block: block) }
+            for token in installed {
+                Self.removeHALListener(token, queue: listenerQueue, block: block)
+            }
         }
     }
 
@@ -74,15 +82,25 @@ final class AudioModel {
         guard !started else { return }
         started = true
         config = deps.loadConfig()
-        if !config.peerHost.isEmpty { NSLog("%@", "AudioBar peer host \(config.peerHost)") }
+        if !config.peerHost.isEmpty {
+            NSLog("%@", "AudioBar peer host \(config.peerHost)")
+        }
         if deps.askPeer == nil {
-            peer.start(secret: config.secret) { [weak self] address in
-                Task { @MainActor [weak self] in self?.disconnectFromPeer(address: address) }
+            peer.start(secret: config.secret) { [weak self] address, reply in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        reply(false)
+                        return
+                    }
+                    reply(self.disconnectFromPeer(address: address))
+                }
             }
         }
         refresh(includeBluetooth: !deps.deferInitialBluetooth)
         if deps.deferInitialBluetooth {
-            DispatchQueue.main.async { [weak self] in self?.refreshBluetoothOnly() }
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshBluetoothOnly()
+            }
         }
     }
 
@@ -115,7 +133,9 @@ final class AudioModel {
             return
         }
         pendingRefresh?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.refresh(includeBluetooth: true) }
+        let work = DispatchWorkItem { [weak self] in
+            self?.refresh(includeBluetooth: true)
+        }
         pendingRefresh = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: work)
     }
@@ -148,7 +168,9 @@ final class AudioModel {
 
     func pullBluetooth(address: String) {
         guard !pullInProgress else { return }
-        if cachedBT == nil { refreshBluetoothOnly() }
+        if cachedBT == nil {
+            refreshBluetoothOnly()
+        }
         guard let chosen = snapshot.pullCandidates.first(where: { $0.address == address })
             ?? snapshot.pullCandidates.first(where: { $0.address == snapshot.preferredPullAddress }) else {
             setStatus("No Bluetooth device to pull", isError: true)
@@ -157,9 +179,13 @@ final class AudioModel {
         pullInProgress = true
         remember(address: chosen.address)
         setStatus("Asking the other Mac to release \(chosen.name)…")
-        let ask = deps.askPeer ?? { [peer] a, h, s, cb in peer.askToDisconnect(address: a, peerHost: h, secret: s, completion: cb) }
+        let ask = deps.askPeer ?? { [peer] a, h, s, cb in
+            peer.askToDisconnect(address: a, peerHost: h, secret: s, completion: cb)
+        }
         ask(chosen.address, config.peerHost, config.secret) { [weak self] result in
-            Task { @MainActor [weak self] in self?.continuePull(chosen, peerResult: result) }
+            Task { @MainActor [weak self] in
+                self?.continuePull(chosen, peerResult: result)
+            }
         }
     }
 
@@ -208,7 +234,11 @@ final class AudioModel {
 
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
-            try enabled ? deps.registerLogin() : deps.unregisterLogin()
+            if enabled {
+                try deps.registerLogin()
+            } else {
+                try deps.unregisterLogin()
+            }
             snapshot.loginMessage = nil
         } catch {
             snapshot.loginMessage = error.localizedDescription
@@ -220,21 +250,31 @@ final class AudioModel {
     func refreshLoginItemStatus() {
         let prev = (snapshot.launchAtLogin, snapshot.launchApprovalRequired)
         applyLoginState()
-        if prev != (snapshot.launchAtLogin, snapshot.launchApprovalRequired) { onChange?() }
+        if prev != (snapshot.launchAtLogin, snapshot.launchApprovalRequired) {
+            onChange?()
+        }
     }
 
-    func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
 
-    func disconnectFromPeer(address: String) {
+    @discardableResult
+    func disconnectFromPeer(address: String) -> Bool {
         let targets = deps.btTargets()
         cachedBT = targets
         guard targets.contains(where: { $0.address == address }) else {
             NSLog("%@", "AudioBar peer asked to disconnect \(address), which is not paired here")
-            return
+            return false
         }
         NSLog("%@", "AudioBar peer asked to disconnect \(address)")
-        if deps.btClose(address) { setStatus("Disconnected"); refresh(includeBluetooth: true) }
-        else { setStatus("Couldn't disconnect.", isError: true) }
+        if deps.btClose(address) {
+            setStatus("Disconnected")
+            refresh(includeBluetooth: true)
+            return true
+        }
+        setStatus("Couldn't disconnect.", isError: true)
+        return false
     }
 
     func setStatus(_ text: String, isError: Bool = false) {
@@ -257,7 +297,9 @@ final class AudioModel {
         let muteChanged = selectors.contains(kAudioDevicePropertyMute)
         if volChanged {
             next.outputVolume = deps.audio.fastOutputVolume(deviceID: next.defaultOutputID)
-            if next.inputVolumeEnabled { next.inputVolume = deps.audio.inputControls(deviceID: next.defaultInputID).volume }
+            if next.inputVolumeEnabled || next.inputVolume != nil {
+                next.inputVolume = deps.audio.inputControls(deviceID: next.defaultInputID).volume
+            }
         }
         if balChanged || (volChanged && next.balanceEnabled) {
             next.balance = deps.audio.fastOutputBalance(deviceID: next.defaultOutputID)
@@ -265,7 +307,10 @@ final class AudioModel {
         if muteChanged {
             next.outputMuted = deps.audio.fastOutputMuted(deviceID: next.defaultOutputID)
         }
-        if next != snapshot { snapshot = next; onChange?() }
+        if next != snapshot {
+            snapshot = next
+            onChange?()
+        }
     }
 
     private func refreshBluetoothOnly() {
@@ -273,7 +318,10 @@ final class AudioModel {
         cachedBT = targets
         var next = snapshot
         applyBluetoothFields(&next, targets: targets)
-        if next != snapshot { snapshot = next; onChange?() }
+        if next != snapshot {
+            snapshot = next
+            onChange?()
+        }
     }
 
     @discardableResult
@@ -303,13 +351,20 @@ final class AudioModel {
         next.inputVolume = inCtrl.volume
         next.inputVolumeEnabled = inCtrl.volumeWritable
         let targets = includeBluetooth ? deps.btTargets() : (cachedBT ?? [])
-        if includeBluetooth { cachedBT = targets }
+        if includeBluetooth {
+            cachedBT = targets
+        }
         applyBluetoothFields(&next, targets: targets)
         let previous = snapshot
         snapshot = next
         applyLoginState()
-        if deps.registerHALListeners { syncListeners(outputs, inputs, defOut, defIn) }
-        if snapshot != previous { onChange?(); return true }
+        if deps.registerHALListeners {
+            syncListeners(outputs, inputs, defOut, defIn)
+        }
+        if snapshot != previous {
+            onChange?()
+            return true
+        }
         return false
     }
 
@@ -324,7 +379,9 @@ final class AudioModel {
         snap.pullCandidates = candidates
         snap.preferredPullAddress = preferredAddress(among: candidates)
         let groups = Set(btListed.map { dev -> String in
-            if let r = BluetoothClient.resolve(dev, targets: targets, uidLookup: uid) { return r.address }
+            if let r = BluetoothClient.resolve(dev, targets: targets, uidLookup: uid) {
+                return r.address
+            }
             let f = BluetoothClient.foldedAudioName(dev.name)
             return f.isEmpty ? "id:\(dev.id)" : "name:\(f)"
         })
@@ -340,7 +397,9 @@ final class AudioModel {
     private func preferredAddress(among candidates: [PullCandidate]) -> String {
         let saved = deps.defaults.string(forKey: Self.lastAddressKey) ?? ""
         if candidates.contains(where: { $0.address == saved }) { return saved }
-        if let bose = candidates.first(where: { $0.name.range(of: "bose nc 700", options: .caseInsensitive) != nil }) { return bose.address }
+        if let bose = candidates.first(where: { $0.name.range(of: "bose nc 700", options: .caseInsensitive) != nil }) {
+            return bose.address
+        }
         return candidates.first?.address ?? ""
     }
 
@@ -359,7 +418,9 @@ final class AudioModel {
         setStatus(note, isError: isErr)
         let delay = peerResult == .released ? deps.peerReleaseSettleDelay : 0
         if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.connectLocally(candidate, peerNote: note) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.connectLocally(candidate, peerNote: note)
+            }
         } else {
             connectLocally(candidate, peerNote: note)
         }
@@ -371,8 +432,9 @@ final class AudioModel {
     }
 
     private func scheduleOpen(_ candidate: PullCandidate, peerNote: String, opensLeft: Int) {
+        refresh(includeBluetooth: false)
         if deps.btIsConnected(candidate.address) || snapshotMatch(candidate) != nil {
-            waitForAudioDevice(candidate, peerNote: peerNote, remaining: 10)
+            beginWaitForAudioDevice(candidate, peerNote: peerNote)
             return
         }
         _ = deps.btOpen(candidate.address)
@@ -380,32 +442,55 @@ final class AudioModel {
             guard let self else { return }
             self.refresh(includeBluetooth: false)
             if self.deps.btIsConnected(candidate.address) || self.snapshotMatch(candidate) != nil || opensLeft <= 1 {
-                self.waitForAudioDevice(candidate, peerNote: peerNote, remaining: 10)
+                self.beginWaitForAudioDevice(candidate, peerNote: peerNote)
             } else {
                 self.scheduleOpen(candidate, peerNote: peerNote, opensLeft: opensLeft - 1)
             }
         }
     }
 
-    private func waitForAudioDevice(_ candidate: PullCandidate, peerNote: String, remaining: Int) {
+    private func beginWaitForAudioDevice(_ candidate: PullCandidate, peerNote: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        waitForAudioDevice(
+            candidate,
+            peerNote: peerNote,
+            deadline: now + deps.pullWaitTimeout,
+            outputOnlyAfter: now + deps.pullOutputOnlyGrace
+        )
+    }
+
+    private func waitForAudioDevice(
+        _ candidate: PullCandidate,
+        peerNote: String,
+        deadline: CFAbsoluteTime,
+        outputOnlyAfter: CFAbsoluteTime
+    ) {
         pullWaitRetry?.cancel()
         pullWaitRetry = nil
         pullWakeHandler = nil
         refresh(includeBluetooth: false)
         let match = snapshotMatch(candidate)
-        let outReady = match?.output != nil, inReady = match?.input != nil
-        guard remaining <= 0 || (outReady && inReady) || (outReady && remaining <= 3) else {
+        let outReady = match?.output != nil
+        let inReady = match?.input != nil
+        let now = CFAbsoluteTimeGetCurrent()
+        let done = now >= deadline || (outReady && inReady) || (outReady && now >= outputOnlyAfter)
+        guard done else {
             let nextStep: () -> Void = { [weak self] in
-                self?.waitForAudioDevice(candidate, peerNote: peerNote, remaining: remaining - 1)
+                self?.waitForAudioDevice(candidate, peerNote: peerNote, deadline: deadline, outputOnlyAfter: outputOnlyAfter)
             }
             pullWakeHandler = nextStep
             let work = DispatchWorkItem(block: nextStep)
             pullWaitRetry = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + deps.pullPollDelay, execute: work)
+            let waitSlice = min(deps.pullPollDelay, max(0.01, deadline - now))
+            DispatchQueue.main.asyncAfter(deadline: .now() + waitSlice, execute: work)
             return
         }
-        if let out = match?.output { deps.audio.setDefaultOutput(out.id) }
-        if let inp = match?.input { deps.audio.setDefaultInput(inp.id) }
+        if let out = match?.output {
+            deps.audio.setDefaultOutput(out.id)
+        }
+        if let inp = match?.input {
+            deps.audio.setDefaultInput(inp.id)
+        }
         pullInProgress = false
         refresh(includeBluetooth: true)
         let ok = outReady || inReady || deps.btIsConnected(candidate.address)
@@ -437,8 +522,12 @@ final class AudioModel {
             var addr = AudioObjectPropertyAddress(mSelector: t.selector, mScope: t.scope, mElement: t.element)
             guard AudioObjectHasProperty(t.objectID, &addr) else { continue }
             let st = AudioObjectAddPropertyListenerBlock(t.objectID, &addr, listenerQueue, block)
-            if st == noErr { installed.insert(t) }
-            else { rejectedListeners.insert(t); NSLog("%@", "AudioBar: add listener failed (\(st))") }
+            if st == noErr {
+                installed.insert(t)
+            } else {
+                rejectedListeners.insert(t)
+                NSLog("%@", "AudioBar: add listener failed (\(st))")
+            }
         }
     }
 
