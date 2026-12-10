@@ -287,10 +287,7 @@ final class PopoverViewController: NSViewController {
 
         statusLabel.stringValue = snapshot.statusText
         statusLabel.isHidden = snapshot.statusText.isEmpty
-        let failed = snapshot.statusText.contains("Couldn't")
-            || snapshot.statusText.contains("refused")
-            || snapshot.statusText.contains("not Bluetooth")
-        statusLabel.textColor = failed ? .systemRed : .secondaryLabelColor
+        statusLabel.textColor = snapshot.statusIsError ? .systemRed : .secondaryLabelColor
 
         updatePreferredSize()
     }

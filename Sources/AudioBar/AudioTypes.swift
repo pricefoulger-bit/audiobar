@@ -58,6 +58,7 @@ struct AudioSnapshot: Equatable {
     var loginMessage: String?
     /// Result of the last Disconnect or Pull. Empty until the first attempt.
     var statusText = ""
+    var statusIsError = false
     var pullCandidates: [PullCandidate] = []
     /// Last Bluetooth default, otherwise a paired device named like "Bose NC 700".
     var preferredPullAddress = ""
@@ -95,7 +96,7 @@ struct AudioSnapshot: Equatable {
         guard let outputVolume else {
             return "AudioBar"
         }
-        let percent = Int((outputVolume * 100).rounded())
+        let percent = Int((clampUnit(outputVolume) * 100).rounded())
         return "AudioBar — \(percent)%"
     }
 }
@@ -190,5 +191,6 @@ enum StereoMix {
 }
 
 func clampUnit(_ value: Float) -> Float {
-    min(max(value, 0), 1)
+    guard !value.isNaN else { return 0 }
+    return min(max(value, 0), 1)
 }

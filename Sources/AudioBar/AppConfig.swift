@@ -13,8 +13,8 @@ struct AppConfig: Equatable {
     static let port: UInt16 = 47653
     static let secretHeader = "X-AudioBar-Secret"
 
-    static func load() -> AppConfig {
-        let directory = supportDirectory()
+    static func load(in customDirectory: URL? = nil) -> AppConfig {
+        let directory = customDirectory ?? supportDirectory()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let configURL = directory.appendingPathComponent("config.json")
         let secretURL = directory.appendingPathComponent("secret")
@@ -49,11 +49,20 @@ struct AppConfig: Equatable {
         return base.appendingPathComponent("AudioBar", isDirectory: true)
     }
 
-    private static func sanitizedHost(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func sanitizedHost(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ scalar in
+                  let v = scalar.value
+                  return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A)
+                      || (v >= 0x61 && v <= 0x7A) || scalar == "." || scalar == "-" || scalar == ":"
+              }) else {
+            return ""
+        }
+        return trimmed
     }
 
-    private static func sanitizedSecret(_ raw: String) -> String {
+    static func sanitizedSecret(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).filter { !$0.isNewline && $0 != "\r" }
     }
 }

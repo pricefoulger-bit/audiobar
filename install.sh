@@ -9,8 +9,8 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 PEER_HOST="${1:-}"
 SECRET="${2:-}"
 
-if [[ -n "${PEER_HOST}" && ! "${PEER_HOST}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
-  echo "Peer host must look like mac-mini or macbook-air." >&2
+if [[ -n "${PEER_HOST}" && ! "${PEER_HOST}" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]]; then
+  echo "Peer host must look like mac-mini, macbook-air, or a Tailscale IP." >&2
   exit 1
 fi
 if [[ -n "${SECRET}" && ! "${SECRET}" =~ ^[A-Za-z0-9._:-]+$ ]]; then

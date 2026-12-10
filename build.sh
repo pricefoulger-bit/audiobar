@@ -28,14 +28,14 @@ case "${ARCH}" in
 esac
 
 swiftc \
-  -swift-version 5 \
+  -swift-version 6 \
+  -warnings-as-errors \
   -O \
   -target "${TARGET}" \
   -sdk "${SDK}" \
   -framework Foundation \
   -framework AppKit \
   -framework CoreAudio \
-  -framework AudioToolbox \
   -framework ServiceManagement \
   -framework IOBluetooth \
   -framework Network \

@@ -21,7 +21,7 @@ enum BluetoothAddress {
 
     /// First MAC address embedded in a CoreAudio UID or device name.
     static func first(in text: String) -> String? {
-        let pattern = "[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}"
+        let pattern = "(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}(?:(:)[0-9A-Fa-f]{2}(?:\\1[0-9A-Fa-f]{2}){4}|(-)[0-9A-Fa-f]{2}(?:\\2[0-9A-Fa-f]{2}){4})(?![0-9A-Fa-f])"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let match = regex.firstMatch(in: text, options: [], range: range),

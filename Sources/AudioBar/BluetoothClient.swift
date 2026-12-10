@@ -29,13 +29,15 @@ enum BluetoothClient {
     }
 
     static func pullCandidates(targets: [BluetoothTarget], coreAudioNames: [String]) -> [PullCandidate] {
-        let foldedNames = coreAudioNames.map { $0.lowercased() }
+        let foldedNames = coreAudioNames.map(foldedAudioName).filter { !$0.isEmpty }
         let audio = targets.filter { target in
             if target.isAudio { return true }
-            let name = target.name.lowercased()
+            let name = foldedAudioName(target.name)
             guard !name.isEmpty else { return false }
+            if foldedNames.contains(name) { return true }
+            guard name.count > 3 else { return false }
             return foldedNames.contains { existing in
-                existing == name || existing.contains(name) || name.contains(existing)
+                existing.count > 3 && (existing.contains(name) || name.contains(existing))
             }
         }
         let candidates = audio.map { PullCandidate(address: $0.address, name: $0.name) }
@@ -47,30 +49,39 @@ enum BluetoothClient {
         }
     }
 
-    static func resolve(_ device: AudioDevice, targets: [BluetoothTarget]) -> BluetoothTarget? {
+    static func resolve(_ device: AudioDevice, targets: [BluetoothTarget], uidLookup: (AudioDeviceID) -> String = { CoreAudioSystem.deviceUID($0) }) -> BluetoothTarget? {
         guard device.isBluetooth else { return nil }
-        let uid = CoreAudioSystem.deviceUID(device.id)
+        let uid = uidLookup(device.id)
         if let address = BluetoothAddress.first(in: uid) ?? BluetoothAddress.first(in: device.name) {
             if let known = targets.first(where: { $0.address == address }) {
                 return known
             }
             return BluetoothTarget(address: address, name: device.name, isAudio: true, connected: isConnected(address: address))
         }
-        return targets.first { sameAudioName($0.name, device.name) }
+        let targetName = foldedAudioName(device.name)
+        if let exact = targets.first(where: { foldedAudioName($0.name) == targetName && !targetName.isEmpty }) {
+            return exact
+        }
+        let fuzzy = targets.filter { fuzzyAudioNameMatch($0.name, device.name) }
+        return fuzzy.count == 1 ? fuzzy[0] : nil
     }
 
-    static func match(_ candidate: PullCandidate, devices: [AudioDevice]) -> AudioDevice? {
+    static func match(_ candidate: PullCandidate, devices: [AudioDevice], uidLookup: (AudioDeviceID) -> String = { CoreAudioSystem.deviceUID($0) }) -> AudioDevice? {
         let address = candidate.address
         let colon = address.replacingOccurrences(of: "-", with: ":")
-        for device in devices where device.isBluetooth {
-            let uid = CoreAudioSystem.deviceUID(device.id).lowercased()
+        let btDevices = devices.filter(\.isBluetooth)
+        for device in btDevices {
+            let uid = uidLookup(device.id).lowercased()
             if uid.contains(address) || uid.contains(colon) {
                 return device
             }
         }
-        return devices.first { device in
-            device.isBluetooth && sameAudioName(device.name, candidate.name)
+        let wanted = foldedAudioName(candidate.name)
+        if let exact = btDevices.first(where: { foldedAudioName($0.name) == wanted && !wanted.isEmpty }) {
+            return exact
         }
+        let fuzzy = btDevices.filter { fuzzyAudioNameMatch($0.name, candidate.name) }
+        return fuzzy.count == 1 ? fuzzy[0] : nil
     }
 
     @discardableResult
@@ -146,14 +157,21 @@ enum BluetoothClient {
     }
 
     /// "Bose NC 700 Headphones" and "Bose NC 700 Hands-Free" are the same headset.
-    private static func sameAudioName(_ lhs: String, _ rhs: String) -> Bool {
+    static func sameAudioName(_ lhs: String, _ rhs: String) -> Bool {
+        let left = foldedAudioName(lhs)
+        let right = foldedAudioName(rhs)
+        guard !left.isEmpty, !right.isEmpty else { return false }
+        return left == right
+    }
+
+    private static func fuzzyAudioNameMatch(_ lhs: String, _ rhs: String) -> Bool {
         let left = foldedAudioName(lhs)
         let right = foldedAudioName(rhs)
         guard left.count > 3, right.count > 3 else { return false }
-        return left == right || left.contains(right) || right.contains(left)
+        return left.contains(right) || right.contains(left)
     }
 
-    private static func foldedAudioName(_ name: String) -> String {
+    static func foldedAudioName(_ name: String) -> String {
         var folded = name.lowercased()
         let suffixes = [" headphones", " headset", " hands-free", " hands free", " microphone"]
         var trimmed = true
