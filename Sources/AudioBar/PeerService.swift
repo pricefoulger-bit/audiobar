@@ -2,29 +2,30 @@ import Darwin
 import Foundation
 import Network
 
-enum PeerAskResult: Equatable, Sendable {
-    case released
-    case unreachable
-    case refused
+enum PeerAskResult: Equatable, Sendable { case released, unreachable, refused }
+
+struct ParsedRequest: Equatable {
+    var method: String
+    var path: String
+    var secret: String
+    var body: Data
 }
 
-/// Listens on port 47653 for `POST /disconnect` and asks the peer to do the same.
-///
-/// Requests must carry `X-AudioBar-Secret`. IPv4 peers must sit in Tailscale's
-/// 100.64.0.0/10 range. IPv6 peers must use Tailscale's `fd7a:` prefix.
 final class PeerService: @unchecked Sendable {
+    private static let crlf = Data([13, 10])
+    private static let headerEnd = Data([13, 10, 13, 10])
+    private static let reasons = [200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found"]
+
     private let queue = DispatchQueue(label: "com.pricefoulger.audiobar.peer")
     private let clientQueue = DispatchQueue(label: "com.pricefoulger.audiobar.peer.clients", attributes: .concurrent)
-    private let stateLock = NSLock()
+    private let lock = NSLock()
     private var listenFD: Int32 = -1
     private(set) var boundPort: UInt16 = 0
     private var secret = ""
     private var onDisconnect: (@Sendable (String) -> Void)?
     private var isPeerAllowed: @Sendable (sockaddr_storage) -> Bool = PeerService.isTailscalePeer
 
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 
     @discardableResult
     func start(
@@ -34,219 +35,127 @@ final class PeerService: @unchecked Sendable {
         onDisconnect: @escaping @Sendable (String) -> Void
     ) -> Bool {
         stop()
-        stateLock.lock()
-        self.secret = secret
-        self.onDisconnect = onDisconnect
-        self.isPeerAllowed = isPeerAllowed
-        stateLock.unlock()
-
+        lock.withLock { self.secret = secret; self.onDisconnect = onDisconnect; self.isPeerAllowed = isPeerAllowed }
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            NSLog("%@", "AudioBar listener failed to open a socket")
-            return false
-        }
-        setOption(fd, level: SOL_SOCKET, name: SO_REUSEADDR, value: Int32(1))
-        setOption(fd, level: IPPROTO_IPV6, name: IPV6_V6ONLY, value: Int32(0))
+        guard fd >= 0 else { NSLog("%@", "AudioBar listener failed to open a socket"); return false }
+        setOption(fd, SOL_SOCKET, SO_REUSEADDR, Int32(1))
+        setOption(fd, IPPROTO_IPV6, IPV6_V6ONLY, Int32(0))
 
-        var address = sockaddr_in6()
-        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-        address.sin6_family = sa_family_t(AF_INET6)
-        address.sin6_port = in_port_t(port).bigEndian
-        address.sin6_addr = in6addr_any
-        let bound = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                bind(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_in6>.size))
-            }
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = in_port_t(port).bigEndian
+        addr.sin6_addr = in6addr_any
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
         }
         guard bound == 0, listen(fd, 8) == 0 else {
             NSLog("%@", "AudioBar listener failed to bind port \(port)")
             close(fd)
             return false
         }
-        var actual = sockaddr_in6()
-        var actualLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
-        let resolvedPort: UInt16
-        if withUnsafeMutablePointer(to: &actual, { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &actualLen) }
-        }) == 0 {
-            resolvedPort = UInt16(bigEndian: actual.sin6_port)
-        } else {
-            resolvedPort = port
-        }
-        stateLock.lock()
-        listenFD = fd
-        boundPort = resolvedPort
-        stateLock.unlock()
-
+        var actual = sockaddr_in6(), actualLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        let ok = withUnsafeMutablePointer(to: &actual) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &actualLen) }
+        } == 0
+        let resolvedPort = ok ? UInt16(bigEndian: actual.sin6_port) : port
+        lock.withLock { listenFD = fd; boundPort = resolvedPort }
         NSLog("%@", "AudioBar listening on port \(resolvedPort)")
-        let thread = Thread { [weak self] in
-            self?.acceptLoop(fd: fd)
-        }
+        let thread = Thread { [weak self] in self?.acceptLoop(fd: fd) }
         thread.name = "AudioBar peer"
         thread.start()
         return true
     }
 
     func stop() {
-        stateLock.lock()
-        let fd = listenFD
-        listenFD = -1
-        boundPort = 0
-        stateLock.unlock()
-        if fd >= 0 {
-            shutdown(fd, SHUT_RDWR)
-            close(fd)
-        }
+        let fd = lock.withLock { let old = listenFD; listenFD = -1; boundPort = 0; return old }
+        if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd) }
     }
 
     static func hostsToTry(for rawHost: String) -> [String] {
         let host = AppConfig.sanitizedHost(rawHost)
         guard !host.isEmpty else { return [] }
-        if host.contains(":") || isIPv4Literal(host) || host.contains(".") {
+        var ipv4 = in_addr()
+        if host.contains(":") || host.contains(".") || host.withCString({ inet_pton(AF_INET, $0, &ipv4) == 1 }) {
             return [host]
         }
         return [host, "\(host).local"]
     }
 
-    private static func isIPv4Literal(_ host: String) -> Bool {
-        var addr = in_addr()
-        return host.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
-    }
-
-    func askToDisconnect(
-        address: String,
-        peerHost: String,
-        secret: String,
-        port: UInt16 = AppConfig.port,
-        completion: @escaping @Sendable (PeerAskResult) -> Void
-    ) {
+    func askToDisconnect(address: String, peerHost: String, secret: String, port: UInt16 = AppConfig.port, completion: @escaping @Sendable (PeerAskResult) -> Void) {
         let hosts = Self.hostsToTry(for: peerHost)
         let normalized = BluetoothAddress.normalize(address)
-        guard !hosts.isEmpty, !secret.isEmpty, !normalized.isEmpty else {
-            completion(.unreachable)
-            return
-        }
+        guard !hosts.isEmpty, !secret.isEmpty, !normalized.isEmpty else { completion(.unreachable); return }
         let body = (try? JSONSerialization.data(withJSONObject: ["address": normalized])) ?? Data()
         attempt(hosts: hosts, index: 0, port: port, body: body, secret: secret, completion: completion)
     }
 
-    private func setOption<T>(_ fd: Int32, level: Int32, name: Int32, value: T) {
-        var stored = value
-        withUnsafePointer(to: &stored) { pointer in
-            _ = setsockopt(fd, level, name, pointer, socklen_t(MemoryLayout<T>.size))
+    func handle(client: Int32, peer: sockaddr_storage) {
+        let (allowed, expected, disconnect) = lock.withLock { (isPeerAllowed, secret, onDisconnect) }
+        guard allowed(peer) else {
+            NSLog("%@", "AudioBar rejected a peer outside Tailscale")
+            writeResponse(client, 403, "forbidden")
+            return
         }
+        guard let req = Self.parseRequest(readRequest(client)) else { writeResponse(client, 400, "bad request"); return }
+        guard req.method == "POST", req.path == "/disconnect" else { writeResponse(client, 404, "not found"); return }
+        guard Self.secretsMatch(req.secret, expected), !expected.isEmpty else { writeResponse(client, 401, "unauthorized"); return }
+        guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+              let raw = obj["address"] as? String else { writeResponse(client, 400, "bad request"); return }
+        let address = BluetoothAddress.normalize(raw)
+        guard !address.isEmpty else { writeResponse(client, 400, "bad request"); return }
+        if let disconnect { DispatchQueue.main.async { disconnect(address) } }
+        writeResponse(client, 200, "ok")
+    }
+
+    private func setOption<T>(_ fd: Int32, _ level: Int32, _ name: Int32, _ value: T) {
+        var v = value
+        withUnsafePointer(to: &v) { _ = setsockopt(fd, level, name, $0, socklen_t(MemoryLayout<T>.size)) }
     }
 
     private func acceptLoop(fd: Int32) {
         while true {
-            var peer = sockaddr_storage()
-            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let client = withUnsafeMutablePointer(to: &peer) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                    accept(fd, socketAddress, &length)
-                }
+            var peer = sockaddr_storage(), len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let client = withUnsafeMutablePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) }
             }
-            if client < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            let capturedPeer = peer
+            if client < 0 { if errno == EINTR { continue }; break }
+            let captured = peer
             clientQueue.async { [weak self] in
                 defer { close(client) }
                 guard let self else { return }
                 let timeout = timeval(tv_sec: 2, tv_usec: 0)
-                self.setOption(client, level: SOL_SOCKET, name: SO_RCVTIMEO, value: timeout)
-                self.setOption(client, level: SOL_SOCKET, name: SO_SNDTIMEO, value: timeout)
-                self.handle(client: client, peer: capturedPeer)
+                self.setOption(client, SOL_SOCKET, SO_RCVTIMEO, timeout)
+                self.setOption(client, SOL_SOCKET, SO_SNDTIMEO, timeout)
+                self.handle(client: client, peer: captured)
             }
         }
     }
 
-    func handle(client: Int32, peer: sockaddr_storage) {
-        stateLock.lock()
-        let allowed = isPeerAllowed
-        let currentSecret = secret
-        let disconnect = onDisconnect
-        stateLock.unlock()
-
-        if !allowed(peer) {
-            NSLog("%@", "AudioBar rejected a peer outside Tailscale")
-            writeResponse(client: client, status: 403, message: "forbidden")
-            return
-        }
-        let buffer = readRequest(client: client)
-        guard let request = Self.parseRequest(buffer) else {
-            writeResponse(client: client, status: 400, message: "bad request")
-            return
-        }
-        guard request.method == "POST", request.path == "/disconnect" else {
-            writeResponse(client: client, status: 404, message: "not found")
-            return
-        }
-        guard Self.secretsMatch(request.secret, currentSecret), !currentSecret.isEmpty else {
-            writeResponse(client: client, status: 401, message: "unauthorized")
-            return
-        }
-        guard let object = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
-              let rawAddress = object["address"] as? String else {
-            writeResponse(client: client, status: 400, message: "bad request")
-            return
-        }
-        let address = BluetoothAddress.normalize(rawAddress)
-        guard !address.isEmpty else {
-            writeResponse(client: client, status: 400, message: "bad request")
-            return
-        }
-        if let disconnect {
-            DispatchQueue.main.async {
-                disconnect(address)
-            }
-        }
-        writeResponse(client: client, status: 200, message: "ok")
-    }
-
-    private func readRequest(client: Int32) -> Data {
-        var received = Data()
-        var chunk = [UInt8](repeating: 0, count: 2048)
-        let marker = Data([13, 10, 13, 10])
+    private func readRequest(_ client: Int32) -> Data {
+        var received = Data(), chunk = [UInt8](repeating: 0, count: 2048)
         while received.count < 16 * 1024 {
-            let count = chunk.withUnsafeMutableBytes { pointer -> Int in
-                guard let base = pointer.baseAddress else { return -1 }
-                return recv(client, base, pointer.count, 0)
-            }
-            if count <= 0 { break }
-            received.append(contentsOf: chunk.prefix(count))
-            if let range = received.range(of: marker) {
-                let headerData = received.subdata(in: received.startIndex..<range.lowerBound)
-                guard let header = String(data: headerData, encoding: .utf8) else { break }
-                let length = Self.contentLength(header)
-                if length < 0 || length > 8192 || received.endIndex >= range.upperBound + length {
-                    break
-                }
+            let n = chunk.withUnsafeMutableBytes { $0.baseAddress.map { recv(client, $0, 2048, 0) } ?? -1 }
+            if n <= 0 { break }
+            received.append(contentsOf: chunk.prefix(n))
+            if let range = received.range(of: Self.headerEnd) {
+                guard let hdr = String(data: received.subdata(in: received.startIndex..<range.lowerBound), encoding: .utf8) else { break }
+                let len = Self.contentLength(hdr)
+                if len < 0 || len > 8192 || received.endIndex >= range.upperBound + len { break }
             }
         }
         return received
     }
 
-    private func writeResponse(client: Int32, status: Int, message: String) {
-        let reason: String
-        switch status {
-        case 200: reason = "OK"
-        case 400: reason = "Bad Request"
-        case 401: reason = "Unauthorized"
-        case 403: reason = "Forbidden"
-        case 404: reason = "Not Found"
-        default: reason = "Error"
-        }
-        let raw = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(message.utf8.count)\r\nConnection: close\r\n\r\n\(message)"
-        let bytes = Array(raw.utf8)
-        bytes.withUnsafeBytes { pointer in
-            guard let base = pointer.baseAddress else { return }
+    private func writeResponse(_ client: Int32, _ status: Int, _ message: String) {
+        let raw = "HTTP/1.1 \(status) \(Self.reasons[status] ?? "Error")\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(message.utf8.count)\r\nConnection: close\r\n\r\n\(message)"
+        Array(raw.utf8).withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
             var sent = 0
-            while sent < pointer.count {
-                let count = send(client, base.advanced(by: sent), pointer.count - sent, 0)
-                if count <= 0 { break }
-                sent += count
+            while sent < ptr.count {
+                let n = send(client, base.advanced(by: sent), ptr.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
             }
         }
     }
@@ -254,206 +163,129 @@ final class PeerService: @unchecked Sendable {
     static func isTailscalePeer(_ peer: sockaddr_storage) -> Bool {
         var peer = peer
         if peer.ss_family == sa_family_t(AF_INET) {
-            let address = withUnsafePointer(to: &peer) { pointer in
-                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-            }
-            return Self.isTailscaleIPv4(address)
+            return isTailscaleIPv4(withUnsafePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr } })
         }
         if peer.ss_family == sa_family_t(AF_INET6) {
-            let address = withUnsafePointer(to: &peer) { pointer in
-                pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
-            }
-            return Self.isTailscaleIPv6(address)
+            return isTailscaleIPv6(withUnsafePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr } })
         }
         return false
     }
 
     static func isTailscaleIPv4(_ address: in_addr) -> Bool {
-        let host = UInt32(bigEndian: address.s_addr)
-        let first = UInt8((host >> 24) & 0xff)
-        let second = UInt8((host >> 16) & 0xff)
-        return first == 100 && second >= 64 && second <= 127
+        let h = UInt32(bigEndian: address.s_addr)
+        return ((h >> 24) & 0xff) == 100 && ((h >> 16) & 0xff) >= 64 && ((h >> 16) & 0xff) <= 127
     }
 
     static func isTailscaleIPv6(_ address: in6_addr) -> Bool {
-        let bytes = withUnsafeBytes(of: address) { Array($0) }
-        guard bytes.count >= 16 else { return false }
-        let mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
-        if mapped {
-            return bytes[12] == 100 && bytes[13] >= 64 && bytes[13] <= 127
+        let b = withUnsafeBytes(of: address) { Array($0) }
+        guard b.count >= 16 else { return false }
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+            return b[12] == 100 && b[13] >= 64 && b[13] <= 127
         }
-        return bytes[0] == 0xfd && bytes[1] == 0x7a
+        return b[0] == 0xfd && b[1] == 0x7a
     }
 
     private func attempt(hosts: [String], index: Int, port: UInt16, body: Data, secret: String, completion: @escaping @Sendable (PeerAskResult) -> Void) {
-        guard index < hosts.count else {
-            completion(.unreachable)
-            return
-        }
+        guard index < hosts.count else { completion(.unreachable); return }
         post(host: hosts[index], port: port, body: body, secret: secret) { [weak self] result in
-            switch result {
-            case .released, .refused:
-                completion(result)
-            case .unreachable:
-                self?.attempt(hosts: hosts, index: index + 1, port: port, body: body, secret: secret, completion: completion)
-            }
+            if result == .unreachable { self?.attempt(hosts: hosts, index: index + 1, port: port, body: body, secret: secret, completion: completion) }
+            else { completion(result) }
         }
     }
 
     private func post(host: String, port portNum: UInt16, body: Data, secret: String, completion: @escaping @Sendable (PeerAskResult) -> Void) {
-        guard let port = NWEndpoint.Port(rawValue: portNum) else {
-            completion(.unreachable)
-            return
-        }
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
-        let attempt = PeerAttempt()
-        let queue = self.queue
+        guard let port = NWEndpoint.Port(rawValue: portNum) else { completion(.unreachable); return }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        let once = OnceFlag()
+        let q = queue
         let finish: @Sendable (PeerAskResult) -> Void = { result in
-            attempt.finish(on: queue) {
-                connection.cancel()
-                completion(result)
-            }
+            q.async { guard once.claim() else { return }; conn.cancel(); completion(result) }
         }
         let payload = Self.requestData(host: host, port: portNum, secret: secret, body: body)
-        connection.stateUpdateHandler = { [weak self] state in
+        conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            switch state {
-            case .ready:
-                connection.send(content: payload, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { error in
-                    if error != nil {
-                        finish(.unreachable)
-                        return
-                    }
-                    self.receiveResponse(connection: connection, buffer: Data(), finish: finish)
+            if case .ready = state {
+                conn.send(content: payload, contentContext: .defaultMessage, isComplete: true, completion: .contentProcessed { err in
+                    err == nil ? self.receive(conn, Data(), finish) : finish(.unreachable)
                 })
-            case .failed, .cancelled:
-                finish(.unreachable)
-            default:
-                break
-            }
+            } else if case .failed = state { finish(.unreachable) }
+            else if case .cancelled = state { finish(.unreachable) }
         }
-        connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 1.5) {
-            finish(.unreachable)
-        }
+        conn.start(queue: q)
+        q.asyncAfter(deadline: .now() + 1.5) { finish(.unreachable) }
     }
 
-    private func receiveResponse(connection: NWConnection, buffer: Data, finish: @escaping @Sendable (PeerAskResult) -> Void) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
-            var buffer = buffer
-            if let data {
-                buffer.append(data)
+    private func receive(_ conn: NWConnection, _ buf: Data, _ finish: @escaping @Sendable (PeerAskResult) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, done, err in
+            var buf = buf
+            if let data { buf.append(data) }
+            if let code = Self.statusCode(in: buf), buf.range(of: Self.crlf) != nil {
+                finish(Self.result(forStatus: code)); return
             }
-            if let code = Self.statusCode(in: buffer), buffer.range(of: Data([13, 10])) != nil {
-                finish(Self.result(forStatus: code))
-                return
+            if done || err != nil {
+                finish(Self.statusCode(in: buf).map(Self.result(forStatus:)) ?? .unreachable); return
             }
-            if isComplete || error != nil {
-                if let code = Self.statusCode(in: buffer) {
-                    finish(Self.result(forStatus: code))
-                } else {
-                    finish(.unreachable)
-                }
-                return
-            }
-            self?.receiveResponse(connection: connection, buffer: buffer, finish: finish)
+            self?.receive(conn, buf, finish)
         }
     }
 
     static func requestData(host: String, port: UInt16 = AppConfig.port, secret: String, body: Data) -> Data {
         let hostHeader = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
-        let header = [
-            "POST /disconnect HTTP/1.1",
-            "Host: \(hostHeader)",
-            "Content-Type: application/json",
-            "Content-Length: \(body.count)",
-            "\(AppConfig.secretHeader): \(secret)",
-            "Connection: close",
-            "",
-            "",
-        ].joined(separator: "\r\n")
-        var data = Data(header.utf8)
-        data.append(body)
-        return data
+        let hdr = "POST /disconnect HTTP/1.1\r\nHost: \(hostHeader)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\(AppConfig.secretHeader): \(secret)\r\nConnection: close\r\n\r\n"
+        return Data(hdr.utf8) + body
     }
 
     static func secretsMatch(_ provided: String, _ expected: String) -> Bool {
-        let left = Array(provided.utf8)
-        let right = Array(expected.utf8)
-        guard left.count == right.count, !left.isEmpty else { return false }
-        var diff: UInt8 = 0
-        for index in 0..<left.count {
-            diff |= left[index] ^ right[index]
-        }
-        return diff == 0
+        let l = Array(provided.utf8), r = Array(expected.utf8)
+        guard l.count == r.count, !l.isEmpty else { return false }
+        return zip(l, r).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
     static func statusCode(in data: Data) -> Int? {
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard let line = String(data: data, encoding: .utf8)?.split(separator: "\n", maxSplits: 1).first else { return nil }
         let parts = line.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-        return Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
+        return parts.count >= 2 ? Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
     }
 
     static func result(forStatus code: Int) -> PeerAskResult {
-        if code == 200 { return .released }
-        if code == 401 || code == 403 { return .refused }
-        return .unreachable
+        code == 200 ? .released : (code == 401 || code == 403 ? .refused : .unreachable)
     }
 
     static func parseRequest(_ buffer: Data) -> ParsedRequest? {
-        guard let marker = buffer.range(of: Data([13, 10, 13, 10])) else { return nil }
-        let headerData = buffer.subdata(in: buffer.startIndex..<marker.lowerBound)
-        guard let header = String(data: headerData, encoding: .utf8) else { return nil }
-        let length = contentLength(header)
-        guard length >= 0, length <= 8192 else { return nil }
-        let bodyStart = marker.upperBound
-        let bodyEnd = bodyStart + length
-        guard buffer.endIndex >= bodyEnd else { return nil }
-        let body = buffer.subdata(in: bodyStart..<bodyEnd)
-        let lines = header.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let pieces = requestLine.split(separator: " ")
-        guard pieces.count >= 2 else { return nil }
-        let method = String(pieces[0])
-        let path = String(pieces[1].split(separator: "?").first ?? pieces[1])
-        return ParsedRequest(method: method, path: path, secret: headerValue(header, name: AppConfig.secretHeader), body: body)
+        guard let marker = buffer.range(of: headerEnd),
+              let header = String(data: buffer.subdata(in: buffer.startIndex..<marker.lowerBound), encoding: .utf8) else { return nil }
+        let len = contentLength(header)
+        let bodyEnd = marker.upperBound + len
+        guard len >= 0, len <= 8192, buffer.endIndex >= bodyEnd,
+              let line = header.components(separatedBy: "\r\n").first else { return nil }
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        return ParsedRequest(
+            method: String(parts[0]),
+            path: String(parts[1].split(separator: "?").first ?? parts[1]),
+            secret: headerValue(header, name: AppConfig.secretHeader),
+            body: buffer.subdata(in: marker.upperBound..<bodyEnd)
+        )
     }
 
     private static func contentLength(_ header: String) -> Int {
         let raw = headerValue(header, name: "Content-Length")
-        if raw.isEmpty { return 0 }
-        return Int(raw) ?? -1
+        return raw.isEmpty ? 0 : (Int(raw) ?? -1)
     }
 
     private static func headerValue(_ header: String, name: String) -> String {
         let wanted = name.lowercased()
         for line in header.components(separatedBy: "\r\n") {
-            guard let split = line.firstIndex(of: ":") else { continue }
-            let key = line[..<split].trimmingCharacters(in: .whitespaces).lowercased()
-            if key == wanted {
-                return line[line.index(after: split)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let i = line.firstIndex(of: ":") else { continue }
+            if line[..<i].trimmingCharacters(in: .whitespaces).lowercased() == wanted {
+                return line[line.index(after: i)...].trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         return ""
     }
 }
 
-struct ParsedRequest: Equatable {
-    var method: String
-    var path: String
-    var secret: String
-    var body: Data
-}
-
-private final class PeerAttempt: @unchecked Sendable {
-    private var finished = false
-    func finish(on queue: DispatchQueue, _ body: @escaping @Sendable () -> Void) {
-        queue.async {
-            if self.finished { return }
-            self.finished = true
-            body()
-        }
-    }
+private final class OnceFlag: @unchecked Sendable {
+    private var done = false
+    func claim() -> Bool { if done { return false }; done = true; return true }
 }

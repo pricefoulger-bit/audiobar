@@ -136,7 +136,7 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         if inputs > 0 { setStreams(id, scope: kAudioDevicePropertyScopeInput, count: inputs) }
     }
 
-    func hasProperty(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
+    func has(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
             if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices { return true }
@@ -144,12 +144,12 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         }
     }
 
-    func isSettable(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
+    func settable(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock { settable.contains(key) }
     }
 
-    func getPropertyDataSize(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> (OSStatus, UInt32) {
+    func dataSize(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress) -> (OSStatus, UInt32) {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
             if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices {
@@ -162,7 +162,7 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         }
     }
 
-    func getPropertyData(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress, size: inout UInt32, data: UnsafeMutableRawPointer) -> OSStatus {
+    func get(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress, _ size: inout UInt32, _ data: UnsafeMutableRawPointer) -> OSStatus {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
             if objectID == AudioObjectID(kAudioObjectSystemObject) && address.mSelector == kAudioHardwarePropertyDevices {
@@ -195,7 +195,7 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
         }
     }
 
-    func setPropertyData(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress, size: UInt32, data: UnsafeRawPointer) -> OSStatus {
+    func set(_ objectID: AudioObjectID, _ address: AudioObjectPropertyAddress, _ size: UInt32, _ data: UnsafeRawPointer) -> OSStatus {
         let key = PropKey(objectID: objectID, selector: address.mSelector, scope: address.mScope, element: address.mElement)
         return lock.withLock {
             writeLog.append(key)
@@ -320,10 +320,10 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     check(BluetoothClient.sameAudioName("Bose NC 700 Headphones", "Bose NC 700 Hands-Free"), "same headset folded")
     check(!BluetoothClient.sameAudioName("AirPods", "AirPods Pro"), "AirPods != AirPods Pro")
 
-    let airpods = BluetoothTarget(address: "aa-aa-aa-aa-aa-01", name: "AirPods", isAudio: true, connected: false)
-    let airpodsPro = BluetoothTarget(address: "aa-aa-aa-aa-aa-02", name: "AirPods Pro", isAudio: true, connected: false)
-    let bose = BluetoothTarget(address: "bb-bb-bb-bb-bb-01", name: "Bose NC 700", isAudio: true, connected: false)
-    let tiny = BluetoothTarget(address: "cc-cc-cc-cc-cc-01", name: "A", isAudio: false, connected: false)
+    let airpods = BluetoothTarget(address: "aa-aa-aa-aa-aa-01", name: "AirPods", isAudio: true)
+    let airpodsPro = BluetoothTarget(address: "aa-aa-aa-aa-aa-02", name: "AirPods Pro", isAudio: true)
+    let bose = BluetoothTarget(address: "bb-bb-bb-bb-bb-01", name: "Bose NC 700", isAudio: true)
+    let tiny = BluetoothTarget(address: "cc-cc-cc-cc-cc-01", name: "A", isAudio: false)
 
     let devPro = AudioDevice(id: 1, name: "AirPods Pro", transport: kAudioDeviceTransportTypeBluetooth)
     let resolvedPro = BluetoothClient.resolve(devPro, targets: [airpods, airpodsPro], uidLookup: { _ in "no-mac" })
@@ -479,12 +479,13 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     hal.setUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice, value: 10)
     hal.setUInt32(sys, kAudioHardwarePropertyDefaultInputDevice, value: 20)
 
-    let outs = CoreAudioSystem.devices(direction: .output, backend: hal)
+    let audio = CoreAudioSystem(hal: hal)
+    let outs = audio.devices(direction: .output)
     checkEqual(outs.map(\.id), [10, 14], "filtering excludes hidden/sub/autoAgg/dead/cantDefault, keeps built-in + user aggregate")
 
     // Clue #17: setDefaultOutput sets system output & survives system-output failure
     hal.setFailWrite(sys, kAudioHardwarePropertyDefaultSystemOutputDevice)
-    CoreAudioSystem.setDefaultOutput(14, backend: hal)
+    audio.setDefaultOutput(14)
     checkEqual(hal.getUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice), 14, "main output switched even if system output write fails")
 
     // Bug #12: disambiguate colliding identical name + transport
@@ -507,7 +508,7 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     // Clue #18: main mute overrides channel mute
     hal.setUInt32(10, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: kAudioObjectPropertyElementMain, value: 0, writable: true)
     hal.setUInt32(10, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 1, writable: true)
-    let c10 = CoreAudioSystem.outputControls(deviceID: 10, backend: hal)
+    let c10 = audio.outputControls(deviceID: 10)
     checkApprox(c10.volume ?? -1, 0.7)
     checkApprox(c10.balance ?? -1, 0.4)
     checkEqual(c10.muted, false, "main mute overrides channel mute")
@@ -516,11 +517,11 @@ private final class MockHAL: HALBackend, @unchecked Sendable {
     hal.setFloat(14, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 0.8, writable: true)
     hal.setFloat(14, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: 2, value: 0.4, writable: true)
     hal.setUInt32(14, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1, value: 1, writable: true)
-    let c14 = CoreAudioSystem.outputControls(deviceID: 14, backend: hal)
+    let c14 = audio.outputControls(deviceID: 14)
     checkApprox(c14.volume ?? -1, 0.8, "stereo fallback volume")
     checkApprox(c14.balance ?? -1, 0.25, "stereo fallback balance")
     checkEqual(c14.muted, true, "channel-only mute read")
-    let tokens = CoreAudioSystem.observationTokens(outputs: outs, inputs: [], defaultOutput: 14, defaultInput: AudioDeviceID(kAudioObjectUnknown), backend: hal)
+    let tokens = audio.observationTokens(outputs: outs, inputs: [], defaultOutput: 14, defaultInput: AudioDeviceID(kAudioObjectUnknown))
     check(tokens.contains(AudioPropertyToken(objectID: 14, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: 1)), "channel-only mute token watched")
 }
 
@@ -541,14 +542,14 @@ func testAudioModelAndPopoverLayout() {
     var closedAddresses: [String] = []
     var openedAddresses: [String] = []
     var deps = AudioModelDeps()
-    deps.hal = hal
+    deps.audio = CoreAudioSystem(hal: hal)
     deps.defaults = defaults
     deps.registerHALListeners = false
     deps.loginStatus = { .requiresApproval }
     deps.btTargets = {
         [
-            BluetoothTarget(address: "aa-bb-cc-dd-ee-01", name: "Bose NC 700", isAudio: true, connected: false),
-            BluetoothTarget(address: "aa-bb-cc-dd-ee-02", name: "AirPods Pro", isAudio: true, connected: false),
+            BluetoothTarget(address: "aa-bb-cc-dd-ee-01", name: "Bose NC 700", isAudio: true),
+            BluetoothTarget(address: "aa-bb-cc-dd-ee-02", name: "AirPods Pro", isAudio: true),
         ]
     }
     deps.btClose = { addr in closedAddresses.append(addr); return true }

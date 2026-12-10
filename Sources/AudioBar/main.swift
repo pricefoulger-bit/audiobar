@@ -13,14 +13,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var menuTracking = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("AudioBar stays in the menu bar")
         ProcessInfo.processInfo.disableSuddenTermination()
         installMainMenu()
 
         popoverController = PopoverViewController(model: model)
         popover.contentViewController = popoverController
-        // Height follows the content; the controller keeps preferredContentSize in sync.
         _ = popoverController.view
         popover.contentSize = popoverController.preferredContentSize
         popover.behavior = .applicationDefined
@@ -34,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.image = Symbols.image("speaker.wave.2.fill", pointSize: 16, description: "AudioBar")
             button.target = self
             button.action = #selector(togglePopover(_:))
-            // Mouse-up so the click that opens the panel is not also an outside click that closes it.
+            // Mouse-up avoids the opening click also firing the outside-click close monitor.
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityLabel("AudioBar")
         }
@@ -46,55 +44,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.start()
         updateStatusItem()
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(appDidResignActive(_:)),
-            name: NSApplication.didResignActiveNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(menuTrackingBegan(_:)),
-            name: NSMenu.didBeginTrackingNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(menuTrackingEnded(_:)),
-            name: NSMenu.didEndTrackingNotification,
-            object: nil
-        )
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appDidResignActive), name: NSApplication.didResignActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(menuTrackingBegan), name: NSMenu.didBeginTrackingNotification, object: nil)
+        nc.addObserver(self, selector: #selector(menuTrackingEnded), name: NSMenu.didEndTrackingNotification, object: nil)
     }
 
-    @objc private func menuTrackingBegan(_ notification: Notification) {
-        menuTracking = true
-    }
-
-    @objc private func menuTrackingEnded(_ notification: Notification) {
-        menuTracking = false
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        removeMonitors()
-    }
+    @objc private func menuTrackingBegan() { menuTracking = true }
+    @objc private func menuTrackingEnded() { menuTracking = false }
+    func applicationWillTerminate(_ notification: Notification) { removeMonitors() }
+    func popoverDidClose(_ notification: Notification) { removeMonitors() }
 
     @objc private func togglePopover(_ sender: Any?) {
-        if popover.isShown {
-            closePopover()
-        } else {
-            showPopover()
-        }
+        popover.isShown ? closePopover() : showPopover()
     }
 
-    @objc private func appDidResignActive(_ notification: Notification) {
-        if menuTracking || Date() < ignoreResignUntil {
-            return
-        }
-        closePopover()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        removeMonitors()
+    @objc private func appDidResignActive() {
+        if !menuTracking && Date() >= ignoreResignUntil { closePopover() }
     }
 
     private func showPopover() {
@@ -108,40 +74,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func closePopover() {
         removeMonitors()
-        if popover.isShown {
-            popover.performClose(nil)
-        }
+        if popover.isShown { popover.performClose(nil) }
     }
 
     private func installMonitors() {
         removeMonitors()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            // Don't remove the monitor from inside its own callback.
+            // Defer removal so we never remove a monitor inside its own callback.
             DispatchQueue.main.async {
                 guard let self, !self.menuTracking else { return }
                 self.closePopover()
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                DispatchQueue.main.async {
-                    self?.closePopover()
-                }
-                return nil
-            }
-            return event
+            guard event.keyCode == 53 else { return event }
+            DispatchQueue.main.async { self?.closePopover() }
+            return nil
         }
     }
 
     private func removeMonitors() {
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-            self.globalMonitor = nil
-        }
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
-        }
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
     }
 
     private func updateStatusItem() {
@@ -152,18 +106,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.image = Symbols.image(symbol, pointSize: 16, description: "AudioBar")
         }
         let tip = model.snapshot.statusToolTip
-        if button.toolTip != tip {
-            button.toolTip = tip
-        }
+        if button.toolTip != tip { button.toolTip = tip }
     }
 
     private func installMainMenu() {
-        let mainMenu = NSMenu()
-        let appItem = NSMenuItem()
-        mainMenu.addItem(appItem)
-        let appMenu = NSMenu()
+        let mainMenu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "Quit AudioBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
         NSApp.mainMenu = mainMenu
     }
 }

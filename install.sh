@@ -1,8 +1,5 @@
 #!/bin/bash
-# Build AudioBar, install it to ~/Applications, and open it.
-# Usage: ./install.sh <peer-host> [secret]
-#   On macbook-air:    ./install.sh mac-mini
-#   On mac-mini: ./install.sh macbook-air <secret printed by the first command>
+# Build, install to ~/Applications, and launch AudioBar.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
